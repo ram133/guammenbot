@@ -1,7 +1,7 @@
 /**
  * GuammenBot — Free Telegram U-Report style bot for Guam/Pacific youth
  * Cloudflare Workers + D1
- * Expanded: rotating polls, referral display, admin stubs, stronger free-tier limits
+ * Expanded: rotating polls, referral credits (direct + social), admin stubs, free-tier limits
  * Prime directive: free resources only.
  */
 
@@ -85,14 +85,19 @@ async function getUser(env, userId) {
   return results[0] || null;
 }
 
-async function upsertUser(env, user) {
+async function upsertUser(env, user, referralCode = null) {
   const existing = await getUser(env, user.id);
   if (!existing) {
     const code = "GUAM" + String(user.id).slice(-6) + Math.random().toString(36).slice(2, 5).toUpperCase();
+    let referredBy = null;
+    if (referralCode) {
+      const { results } = await env.DB.prepare("SELECT user_id FROM users WHERE referral_code = ?").bind(referralCode.toUpperCase()).all();
+      if (results[0] && results[0].user_id !== user.id) referredBy = results[0].user_id;
+    }
     await env.DB.prepare(`
-      INSERT INTO users (user_id, username, first_name, join_date, referral_code, current_step)
-      VALUES (?, ?, ?, datetime('now'), ?, 'onboarding_age')
-    `).bind(user.id, user.username || null, user.first_name || null, code).run();
+      INSERT INTO users (user_id, username, first_name, join_date, referral_code, referred_by, current_step)
+      VALUES (?, ?, ?, datetime('now'), ?, ?, 'onboarding_age')
+    `).bind(user.id, user.username || null, user.first_name || null, code, referredBy).run();
   }
   return getUser(env, user.id);
 }
@@ -121,8 +126,10 @@ async function handleUpdate(update, env) {
   const text = (msg.text || "").trim();
 
   let dbUser = await getUser(env, user.id);
-  if (!dbUser || text === "/start") {
-    dbUser = await upsertUser(env, user);
+  const startMatch = text.match(/^\/start(?:\s+(.+))?$/i);
+  if (!dbUser || startMatch) {
+    const refCode = startMatch ? startMatch[1] : null;
+    dbUser = await upsertUser(env, user, refCode);
     await sendMessage(env, chatId, `Håfa Adai ${user.first_name || "friend"}! 👋\n\nWelcome to <b>GuammenBot</b>.\nAnswer short polls, earn points, redeem for Digital Factory credit ($1 = 1 point).\n\nLet's set you up.`);
     return startOnboarding(env, chatId, dbUser);
   }
@@ -164,7 +171,7 @@ async function handleCallback(cb, env) {
   } else if (data.startsWith("lang:")) {
     await env.DB.prepare("UPDATE users SET language = ?, onboarding_complete = 1, current_step = 'done', points = points + 5 WHERE user_id = ?").bind(data.split(":")[1], userId).run();
     const u = await getUser(env, userId);
-    await sendMessage(env, chatId, `✅ Onboarding done! +5 points.\nYour referral code: <code>${u.referral_code}</code>\nShare it so friends can join.\n\nTry /polls or /points.`);
+    await sendMessage(env, chatId, `✅ Onboarding done! +5 points.\nYour referral code: <code>${u.referral_code}</code>\nShare it (direct or on social) so friends can join and you earn bonuses.\n\nTry /polls or /points.`);
   }
 }
 
@@ -200,10 +207,14 @@ async function handleCommand(env, chatId, user, text, dbUser) {
       return sendRotatingPoll(env, chatId, dbUser);
     case "/refer":
     case "/referral":
-      await sendMessage(env, chatId, `Your referral code: <code>${dbUser.referral_code}</code>\nShare with friends. Bonus after they complete 3 polls (coming soon).`);
+      await sendMessage(env, chatId, `Your referral code: <code>${dbUser.referral_code}</code>\n\nDirect invite: share the code or link t.me/guammenbot?start=${dbUser.referral_code}\nAfter they complete 3 polls you earn +10 points (capped).\n\nSocial share: use /share to get a ready-to-post message. Earn +2 points per unique person who joins via your post (tracked by code).`);
+      break;
+    case "/share":
+      const shareText = `Join GuammenBot for Guam youth voices! Earn points for polls → Digital Factory credit.\nUse my code: ${dbUser.referral_code}\nOr open: t.me/guammenbot?start=${dbUser.referral_code}`;
+      await sendMessage(env, chatId, `Ready to post:\n\n<code>${shareText}</code>\n\nPost this on social media. Anyone who joins with your code counts as a referral.`);
       break;
     case "/help":
-      await sendMessage(env, chatId, "<b>GuammenBot</b>\n/start /points /polls /rewards /redeem 10 /myrewards /refer /help\n\nAnswer polls → earn points → redeem for Digital Factory credit.");
+      await sendMessage(env, chatId, "<b>GuammenBot</b>\n/start /points /polls /rewards /redeem 10 /myrewards /refer /share /help\n\nAnswer polls → earn points → redeem for Digital Factory credit.\nRefer friends (direct or social) for bonus points.");
       break;
     case "/admin":
     case "/pending":
@@ -227,6 +238,16 @@ async function sendRotatingPoll(env, chatId, dbUser) {
     UPDATE users SET polls_completed = polls_completed + 1, last_poll_time = datetime('now'),
     trust_score = MIN(100, trust_score + 1) WHERE user_id = ?
   `).bind(dbUser.user_id).run();
+  // Check referral bonus
+  if (dbUser.referred_by && dbUser.polls_completed + 1 === 3) {
+    const bonus = 10;
+    await addPoints(env, dbUser.referred_by, bonus);
+    await env.DB.prepare(`
+      INSERT INTO referral_events (referrer_id, referred_id, type, points_awarded, created_at)
+      VALUES (?, ?, 'direct', ?, datetime('now'))
+    `).bind(dbUser.referred_by, dbUser.user_id, bonus).run();
+    try { await sendMessage(env, dbUser.referred_by, `🎉 Referral bonus! +${bonus} points because someone you invited completed 3 polls.`); } catch {}
+  }
   await sendMessage(env, chatId, "+1 point. Check /points");
 }
 

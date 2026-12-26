@@ -46,6 +46,18 @@ CREATE TABLE IF NOT EXISTS poll_answers (
   FOREIGN KEY (user_id) REFERENCES users(user_id)
 );
 
+CREATE TABLE IF NOT EXISTS referral_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  referrer_id INTEGER,
+  referred_id INTEGER,
+  type TEXT,
+  points_awarded INTEGER DEFAULT 0,
+  created_at TEXT,
+  FOREIGN KEY (referrer_id) REFERENCES users(user_id),
+  FOREIGN KEY (referred_id) REFERENCES users(user_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_users_referral ON users(referral_code);
 CREATE INDEX IF NOT EXISTS idx_redemptions_code ON redemptions(code);
 CREATE INDEX IF NOT EXISTS idx_redemptions_user ON redemptions(user_id);
+CREATE INDEX IF NOT EXISTS idx_referral_events_referrer ON referral_events(referrer_id);
