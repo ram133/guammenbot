@@ -1,4 +1,8 @@
--- schema.sql for Cloudflare D1
+-- schema.sql for Cloudflare D1 (fresh installs)
+-- GuammenBot engagement upgrade: streaks + freezes, trivia, referrals with source tracking,
+-- weekly challenges, badges, real poll_answer tracking, admin tools.
+-- Existing database? Apply migrations/002_engagement_upgrade.sql instead (do not re-run this file's ALTERs).
+
 CREATE TABLE IF NOT EXISTS users (
   user_id INTEGER PRIMARY KEY,
   username TEXT,
@@ -18,12 +22,20 @@ CREATE TABLE IF NOT EXISTS users (
   daily_points INTEGER DEFAULT 0,
   daily_points_date TEXT,
   current_streak INTEGER DEFAULT 0,
+  longest_streak INTEGER DEFAULT 0,
   last_streak_date TEXT,
-  streak_freezes INTEGER DEFAULT 0,
+  streak_freezes INTEGER DEFAULT 1,
   flags TEXT DEFAULT '',
   referral_code TEXT UNIQUE,
   referred_by INTEGER,
-  frozen INTEGER DEFAULT 0
+  referral_source TEXT,
+  referral_rewarded INTEGER DEFAULT 0,
+  frozen INTEGER DEFAULT 0,
+  last_trivia_date TEXT,
+  weekly_polls_count INTEGER DEFAULT 0,
+  weekly_challenge_week TEXT,
+  weekly_challenge_claimed INTEGER DEFAULT 0,
+  badges TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS redemptions (
@@ -68,7 +80,42 @@ CREATE TABLE IF NOT EXISTS viral_metrics (
   notes TEXT
 );
 
+-- Polls sent to users, so Telegram poll_answer updates can be matched back to a user + topic.
+CREATE TABLE IF NOT EXISTS active_polls (
+  telegram_poll_id TEXT PRIMARY KEY,
+  user_id INTEGER,
+  poll_id TEXT,
+  created_at TEXT
+);
+
+-- Indexes: lean and idempotent. Composite indexes cover the multi-column filters/sorts;
+-- rarely queried columns are intentionally left unindexed to protect D1's free write quota.
 CREATE INDEX IF NOT EXISTS idx_users_referral ON users(referral_code);
+CREATE INDEX IF NOT EXISTS idx_users_referred_by ON users(referred_by);
+CREATE INDEX IF NOT EXISTS idx_users_points ON users(points DESC);
+CREATE INDEX IF NOT EXISTS idx_users_village_points ON users(village, points DESC);
+CREATE INDEX IF NOT EXISTS idx_users_weekly ON users(weekly_challenge_week, weekly_polls_count DESC);
+CREATE INDEX IF NOT EXISTS idx_users_last_activity ON users(last_activity);
+CREATE INDEX IF NOT EXISTS idx_redemptions_user_created ON redemptions(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_redemptions_status_created ON redemptions(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_redemptions_code ON redemptions(code);
-CREATE INDEX IF NOT EXISTS idx_redemptions_user ON redemptions(user_id);
+CREATE INDEX IF NOT EXISTS idx_poll_answers_poll_user ON poll_answers(poll_id, user_id);
+CREATE INDEX IF NOT EXISTS idx_poll_answers_user_answered ON poll_answers(user_id, answered_at DESC);
 CREATE INDEX IF NOT EXISTS idx_referral_events_referrer ON referral_events(referrer_id);
+
+-- After deploying this schema (or the migration), run once so SQLite refreshes planner stats:
+--   npx wrangler d1 execute guammenbot-db --remote --command "PRAGMA optimize;"
+
+-- Verify indexes with EXPLAIN QUERY PLAN (users.user_id is the INTEGER PRIMARY KEY):
+--   EXPLAIN QUERY PLAN SELECT * FROM users WHERE user_id = 1;
+--     good: SEARCH users USING INTEGER PRIMARY KEY (rowid=?)
+--   EXPLAIN QUERY PLAN SELECT user_id FROM users WHERE referral_code = 'GUAM123';
+--     good: SEARCH users USING INDEX idx_users_referral (referral_code=?)
+--   EXPLAIN QUERY PLAN SELECT user_id FROM users WHERE referred_by = 1;
+--     good: SEARCH users USING INDEX idx_users_referred_by (referred_by=?)
+--   EXPLAIN QUERY PLAN SELECT code FROM redemptions WHERE user_id = 1 ORDER BY created_at DESC;
+--     good: SEARCH redemptions USING INDEX idx_redemptions_user_created (user_id=?)
+--   EXPLAIN QUERY PLAN SELECT code FROM redemptions WHERE status = 'pending' ORDER BY created_at DESC;
+--     good: SEARCH redemptions USING INDEX idx_redemptions_status_created (status=?)
+--     bad:  SCAN redemptions
+-- Run PRAGMA optimize; once after index changes.
