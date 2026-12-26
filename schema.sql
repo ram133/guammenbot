@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS users (
   last_poll_time TEXT,
   daily_points INTEGER DEFAULT 0,
   daily_points_date TEXT,
+  current_streak INTEGER DEFAULT 0,
+  last_streak_date TEXT,
   flags TEXT DEFAULT '',
   referral_code TEXT UNIQUE,
   referred_by INTEGER,
