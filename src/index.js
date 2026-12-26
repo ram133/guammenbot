@@ -1,7 +1,7 @@
 /**
  * GuammenBot — Free Telegram U-Report style bot for Guam/Pacific youth
  * Cloudflare Workers + D1
- * Expanded: rotating polls, referral credits (direct + social), admin stubs, free-tier limits
+ * Expanded: rotating polls, referral credits (direct + social), viral coefficient tracking, admin stubs, free-tier limits
  * Prime directive: free resources only.
  */
 
@@ -213,8 +213,20 @@ async function handleCommand(env, chatId, user, text, dbUser) {
       const shareText = `Join GuammenBot for Guam youth voices! Earn points for polls → Digital Factory credit.\nUse my code: ${dbUser.referral_code}\nOr open: t.me/guammenbot?start=${dbUser.referral_code}`;
       await sendMessage(env, chatId, `Ready to post:\n\n<code>${shareText}</code>\n\nPost this on social media. Anyone who joins with your code counts as a referral.`);
       break;
+    case "/viral":
+    case "/kfactor":
+      const stats = await calculateViralCoefficient(env);
+      await sendMessage(env, chatId,
+        `<b>Viral Coefficient</b>\n\n` +
+        `Total onboarded users: ${stats.totalUsers}\n` +
+        `Users who referred: ${stats.usersWhoReferred}\n` +
+        `Total successful referrals: ${stats.totalReferrals}\n` +
+        `K-factor: <b>${stats.k}</b>\n\n` +
+        `K > 1 means viral growth. Share more to raise it!`
+      );
+      break;
     case "/help":
-      await sendMessage(env, chatId, "<b>GuammenBot</b>\n/start /points /polls /rewards /redeem 10 /myrewards /refer /share /help\n\nAnswer polls → earn points → redeem for Digital Factory credit.\nRefer friends (direct or social) for bonus points.");
+      await sendMessage(env, chatId, "<b>GuammenBot</b>\n/start /points /polls /rewards /redeem 10 /myrewards /refer /share /viral /help\n\nAnswer polls → earn points → redeem for Digital Factory credit.\nRefer friends (direct or social) for bonus points. Check /viral for growth stats.");
       break;
     case "/admin":
     case "/pending":
@@ -273,6 +285,20 @@ async function showMyRewards(env, chatId, userId) {
   let msg = "<b>Your codes</b>\n";
   results.forEach(r => msg += `• <code>${r.code}</code> $${r.points_spent} (${r.status})\n`);
   await sendMessage(env, chatId, msg);
+}
+
+async function calculateViralCoefficient(env) {
+  const { results: users } = await env.DB.prepare("SELECT COUNT(*) as total FROM users WHERE onboarding_complete = 1").all();
+  const totalUsers = users[0]?.total || 0;
+  const { results: refs } = await env.DB.prepare("SELECT COUNT(DISTINCT referrer_id) as referrers, COUNT(*) as total_refs FROM referral_events").all();
+  const usersWhoReferred = refs[0]?.referrers || 0;
+  const totalReferrals = refs[0]?.total_refs || 0;
+  const k = totalUsers > 0 ? totalReferrals / totalUsers : 0;
+  await env.DB.prepare(`
+    INSERT INTO viral_metrics (calculated_at, total_users, users_who_referred, total_referrals, viral_coefficient)
+    VALUES (datetime('now'), ?, ?, ?, ?)
+  `).bind(totalUsers, usersWhoReferred, totalReferrals, k).run();
+  return { totalUsers, usersWhoReferred, totalReferrals, k: k.toFixed(2) };
 }
 
 async function notifyAdmins(env, text) {

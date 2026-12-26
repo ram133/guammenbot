@@ -57,6 +57,16 @@ CREATE TABLE IF NOT EXISTS referral_events (
   FOREIGN KEY (referred_id) REFERENCES users(user_id)
 );
 
+CREATE TABLE IF NOT EXISTS viral_metrics (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  calculated_at TEXT,
+  total_users INTEGER,
+  users_who_referred INTEGER,
+  total_referrals INTEGER,
+  viral_coefficient REAL,
+  notes TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_users_referral ON users(referral_code);
 CREATE INDEX IF NOT EXISTS idx_redemptions_code ON redemptions(code);
 CREATE INDEX IF NOT EXISTS idx_redemptions_user ON redemptions(user_id);
