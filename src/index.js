@@ -1,9 +1,17 @@
 /**
  * GuammenBot — Free Telegram U-Report style bot for Guam/Pacific youth
  * Cloudflare Workers + D1
- * Expanded: rotating polls, referral credits (direct + social), viral coefficient tracking, admin stubs, free-tier limits
+ * Expanded: polls, trivia game, referrals, viral tracking, shop funnel
  * Prime directive: free resources only.
  */
+
+const GAMES = {
+  trivia: [
+    { q: "What is the capital of Guam?", a: ["Hagåtña", "Tumon", "Dededo", "Agana Heights"], correct: 0 },
+    { q: "Guam is a territory of which country?", a: ["USA", "Japan", "Philippines", "Spain"], correct: 0 },
+    { q: "What is the traditional Chamorro greeting?", a: ["Håfa Adai", "Aloha", "Kia Ora", "Bula"], correct: 0 },
+  ],
+};
 
 const POLLS = [
   {
@@ -35,17 +43,10 @@ const POLLS = [
 
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url);
-    if (request.method === "GET") {
-      return new Response("GuammenBot running. Set webhook to this URL.", { status: 200 });
-    }
+    if (request.method === "GET") return new Response("GuammenBot running.", { status: 200 });
     if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
-
     const secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
-    if (env.WEBHOOK_SECRET && secret !== env.WEBHOOK_SECRET) {
-      return new Response("Unauthorized", { status: 401 });
-    }
-
+    if (env.WEBHOOK_SECRET && secret !== env.WEBHOOK_SECRET) return new Response("Unauthorized", { status: 401 });
     try {
       const update = await request.json();
       await handleUpdate(update, env);
@@ -59,9 +60,7 @@ export default {
 
 async function tg(env, method, body) {
   const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
   const data = await res.json();
   if (!data.ok) console.error("TG error", method, data);
@@ -94,10 +93,7 @@ async function upsertUser(env, user, referralCode = null) {
       const { results } = await env.DB.prepare("SELECT user_id FROM users WHERE referral_code = ?").bind(referralCode.toUpperCase()).all();
       if (results[0] && results[0].user_id !== user.id) referredBy = results[0].user_id;
     }
-    await env.DB.prepare(`
-      INSERT INTO users (user_id, username, first_name, join_date, referral_code, referred_by, current_step)
-      VALUES (?, ?, ?, datetime('now'), ?, ?, 'onboarding_age')
-    `).bind(user.id, user.username || null, user.first_name || null, code, referredBy).run();
+    await env.DB.prepare(`INSERT INTO users (user_id, username, first_name, join_date, referral_code, referred_by, current_step) VALUES (?, ?, ?, datetime('now'), ?, ?, 'onboarding_age')`).bind(user.id, user.username || null, user.first_name || null, code, referredBy).run();
   }
   return getUser(env, user.id);
 }
@@ -110,10 +106,7 @@ async function addPoints(env, userId, amount) {
   if (user.daily_points_date !== today) daily = 0;
   const allowed = Math.max(0, Math.min(amount, 15 - daily));
   if (allowed <= 0) return false;
-  await env.DB.prepare(`
-    UPDATE users SET points = points + ?, daily_points = ?, daily_points_date = ?, last_activity = datetime('now')
-    WHERE user_id = ?
-  `).bind(allowed, daily + allowed, today, userId).run();
+  await env.DB.prepare(`UPDATE users SET points = points + ?, daily_points = ?, daily_points_date = ?, last_activity = datetime('now') WHERE user_id = ?`).bind(allowed, daily + allowed, today, userId).run();
   return true;
 }
 
@@ -124,18 +117,17 @@ async function handleUpdate(update, env) {
   const user = msg.from;
   const chatId = msg.chat.id;
   const text = (msg.text || "").trim();
-
   let dbUser = await getUser(env, user.id);
   const startMatch = text.match(/^\/start(?:\s+(.+))?$/i);
   if (!dbUser || startMatch) {
     const refCode = startMatch ? startMatch[1] : null;
     dbUser = await upsertUser(env, user, refCode);
-    await sendMessage(env, chatId, `Håfa Adai ${user.first_name || "friend"}! 👋\n\nWelcome to <b>GuammenBot</b>.\nAnswer short polls, earn points, redeem for Digital Factory credit ($1 = 1 point).\n\nLet's set you up.`);
+    await sendMessage(env, chatId, `Håfa Adai ${user.first_name || "friend"}! 👋\n\nWelcome to <b>GuammenBot</b>.\nAnswer short polls, play trivia, earn points, redeem for Digital Factory credit ($1 = 1 point).\n\nLet's set you up.`);
     return startOnboarding(env, chatId, dbUser);
   }
   if (text.startsWith("/")) return handleCommand(env, chatId, user, text, dbUser);
   if (!dbUser.onboarding_complete) return handleOnboardingReply(env, chatId, user, text, dbUser);
-  await sendMessage(env, chatId, "Use /help or /polls.");
+  await sendMessage(env, chatId, "Use /help, /polls, or /game.");
 }
 
 async function startOnboarding(env, chatId, dbUser) {
@@ -171,7 +163,14 @@ async function handleCallback(cb, env) {
   } else if (data.startsWith("lang:")) {
     await env.DB.prepare("UPDATE users SET language = ?, onboarding_complete = 1, current_step = 'done', points = points + 5 WHERE user_id = ?").bind(data.split(":")[1], userId).run();
     const u = await getUser(env, userId);
-    await sendMessage(env, chatId, `✅ Onboarding done! +5 points.\nYour referral code: <code>${u.referral_code}</code>\nShare it (direct or on social) so friends can join and you earn bonuses.\n\nTry /polls or /points.`);
+    await sendMessage(env, chatId, `✅ Onboarding done! +5 points.\nYour referral code: <code>${u.referral_code}</code>\nShare it so friends can join.\n\nTry /polls, /game, or /points.`);
+  } else if (data.startsWith("trivia:")) {
+    const parts = data.split(":");
+    const choice = parseInt(parts[1], 10);
+    const correct = parseInt(parts[2], 10);
+    const right = choice === correct;
+    if (right) await addPoints(env, userId, 2);
+    await sendMessage(env, chatId, right ? "✅ Correct! +2 points." : "❌ Not quite. Try another /game!");
   }
 }
 
@@ -190,8 +189,6 @@ async function handleOnboardingReply(env, chatId, user, text, dbUser) {
 
 async function handleCommand(env, chatId, user, text, dbUser) {
   const cmd = text.split(" ")[0].toLowerCase();
-  const isAdmin = env.ADMIN_IDS && env.ADMIN_IDS.split(",").map(s => s.trim()).includes(String(user.id));
-
   switch (cmd) {
     case "/points":
     case "/balance":
@@ -205,69 +202,64 @@ async function handleCommand(env, chatId, user, text, dbUser) {
     case "/polls":
     case "/poll":
       return sendRotatingPoll(env, chatId, dbUser);
+    case "/game":
+    case "/trivia":
+      return startTrivia(env, chatId, dbUser);
     case "/refer":
     case "/referral":
-      await sendMessage(env, chatId, `Your referral code: <code>${dbUser.referral_code}</code>\n\nDirect invite: share the code or link t.me/guammenbot?start=${dbUser.referral_code}\nAfter they complete 3 polls you earn +10 points (capped).\n\nSocial share: use /share to get a ready-to-post message. Earn +2 points per unique person who joins via your post (tracked by code).`);
+      await sendMessage(env, chatId, `Your referral code: <code>${dbUser.referral_code}</code>\nDirect: t.me/guammenbot?start=${dbUser.referral_code}\nSocial: /share\nBonus after they complete 3 polls.`);
       break;
     case "/share":
-      const shareText = `Join GuammenBot for Guam youth voices! Earn points for polls → Digital Factory credit.\nUse my code: ${dbUser.referral_code}\nOr open: t.me/guammenbot?start=${dbUser.referral_code}`;
-      await sendMessage(env, chatId, `Ready to post:\n\n<code>${shareText}</code>\n\nPost this on social media. Anyone who joins with your code counts as a referral.`);
+      const shareText = `Join GuammenBot! Guam youth polls + trivia → points → Digital Factory credit.\nCode: ${dbUser.referral_code}\nt.me/guammenbot?start=${dbUser.referral_code}`;
+      await sendMessage(env, chatId, `Post this:\n\n<code>${shareText}</code>`);
+      break;
+    case "/shop":
+    case "/digitalfactory":
+      await sendMessage(env, chatId, `<b>Digital Factory</b>\nRedeem points as $1 credit.\nUse /rewards to generate a code, then apply at checkout.\nKeep engaging for more offers!`);
       break;
     case "/viral":
     case "/kfactor":
       const stats = await calculateViralCoefficient(env);
-      await sendMessage(env, chatId,
-        `<b>Viral Coefficient</b>\n\n` +
-        `Total onboarded users: ${stats.totalUsers}\n` +
-        `Users who referred: ${stats.usersWhoReferred}\n` +
-        `Total successful referrals: ${stats.totalReferrals}\n` +
-        `K-factor: <b>${stats.k}</b>\n\n` +
-        `K > 1 means viral growth. Share more to raise it!`
-      );
+      await sendMessage(env, chatId, `<b>Viral Coefficient</b>\nUsers: ${stats.totalUsers}\nReferrals: ${stats.totalReferrals}\nK-factor: <b>${stats.k}</b>\nK > 1 = viral. Share more!`);
       break;
     case "/help":
-      await sendMessage(env, chatId, "<b>GuammenBot</b>\n/start /points /polls /rewards /redeem 10 /myrewards /refer /share /viral /help\n\nAnswer polls → earn points → redeem for Digital Factory credit.\nRefer friends (direct or social) for bonus points. Check /viral for growth stats.");
-      break;
-    case "/admin":
-    case "/pending":
-      if (!isAdmin) return sendMessage(env, chatId, "Admin only.");
-      await sendMessage(env, chatId, "Admin commands (free tier):\n/pending — list recent redemptions\nMore coming (fulfill, freeze, etc.). Check D1 console for now.");
+      await sendMessage(env, chatId, "<b>GuammenBot</b>\n/start /points /polls /game /rewards /redeem 10 /refer /share /viral /shop /help\n\nPolls + trivia → points → Digital Factory credit. Refer for bonuses.");
       break;
     default:
       await sendMessage(env, chatId, "Unknown. Try /help");
   }
 }
 
+async function startTrivia(env, chatId, dbUser) {
+  if (!dbUser.onboarding_complete) return sendMessage(env, chatId, "Finish /start first.");
+  const q = GAMES.trivia[Math.floor(Math.random() * GAMES.trivia.length)];
+  await sendMessage(env, chatId, `<b>Guam Trivia</b>\n\n${q.q}`, {
+    reply_markup: { inline_keyboard: q.a.map((opt, i) => [{ text: opt, callback_data: `trivia:${i}:${q.correct}` }]) },
+  });
+}
+
 async function sendRotatingPoll(env, chatId, dbUser) {
   if (!dbUser.onboarding_complete) return sendMessage(env, chatId, "Finish /start first.");
   if (dbUser.last_poll_time && Date.now() - new Date(dbUser.last_poll_time).getTime() < 4 * 3600 * 1000) {
-    return sendMessage(env, chatId, "Wait ~4 hours between polls (anti-fraud).");
+    return sendMessage(env, chatId, "Wait ~4 hours between polls.");
   }
   const poll = POLLS[dbUser.polls_completed % POLLS.length];
   await sendPoll(env, chatId, poll.question, poll.options);
   await addPoints(env, dbUser.user_id, 1);
-  await env.DB.prepare(`
-    UPDATE users SET polls_completed = polls_completed + 1, last_poll_time = datetime('now'),
-    trust_score = MIN(100, trust_score + 1) WHERE user_id = ?
-  `).bind(dbUser.user_id).run();
-  // Check referral bonus
+  await env.DB.prepare(`UPDATE users SET polls_completed = polls_completed + 1, last_poll_time = datetime('now'), trust_score = MIN(100, trust_score + 1) WHERE user_id = ?`).bind(dbUser.user_id).run();
   if (dbUser.referred_by && dbUser.polls_completed + 1 === 3) {
-    const bonus = 10;
-    await addPoints(env, dbUser.referred_by, bonus);
-    await env.DB.prepare(`
-      INSERT INTO referral_events (referrer_id, referred_id, type, points_awarded, created_at)
-      VALUES (?, ?, 'direct', ?, datetime('now'))
-    `).bind(dbUser.referred_by, dbUser.user_id, bonus).run();
-    try { await sendMessage(env, dbUser.referred_by, `🎉 Referral bonus! +${bonus} points because someone you invited completed 3 polls.`); } catch {}
+    await addPoints(env, dbUser.referred_by, 10);
+    await env.DB.prepare(`INSERT INTO referral_events (referrer_id, referred_id, type, points_awarded, created_at) VALUES (?, ?, 'direct', 10, datetime('now'))`).bind(dbUser.referred_by, dbUser.user_id).run();
+    try { await sendMessage(env, dbUser.referred_by, "🎉 Referral bonus! +10 points."); } catch {}
   }
-  await sendMessage(env, chatId, "+1 point. Check /points");
+  await sendMessage(env, chatId, "+1 point. Check /points or play /game");
 }
 
 async function handleRedeem(env, chatId, user, dbUser, text) {
-  if (dbUser.frozen) return sendMessage(env, chatId, "Account frozen. Contact admin.");
+  if (dbUser.frozen) return sendMessage(env, chatId, "Account frozen.");
   if (dbUser.polls_completed < 5) return sendMessage(env, chatId, `Need 5 polls first. You have ${dbUser.polls_completed}.`);
   const amount = parseInt(text.split(" ")[1], 10);
-  if (!amount || amount < 5) return sendMessage(env, chatId, `Balance: ${dbUser.points}\nUse /redeem 10 (min 5). 1 point = $1.`);
+  if (!amount || amount < 5) return sendMessage(env, chatId, `Balance: ${dbUser.points}\nUse /redeem 10 (min 5).`);
   if (amount > dbUser.points) return sendMessage(env, chatId, `Not enough points (${dbUser.points}).`);
   const code = "DF-GUAM-" + Math.random().toString(36).slice(2, 8).toUpperCase();
   const expires = new Date(Date.now() + 90 * 86400000).toISOString();
@@ -275,7 +267,7 @@ async function handleRedeem(env, chatId, user, dbUser, text) {
     env.DB.prepare("INSERT INTO redemptions (user_id, points_spent, code, dollar_value, status, expires_at, created_at) VALUES (?, ?, ?, ?, 'pending', ?, datetime('now'))").bind(user.id, amount, code, amount, expires),
     env.DB.prepare("UPDATE users SET points = points - ? WHERE user_id = ?").bind(amount, user.id),
   ]);
-  await sendMessage(env, chatId, `✅ Code: <code>${code}</code>\nValue: $${amount}\nExpires in 90 days.\n\nApply at Digital Factory checkout.`);
+  await sendMessage(env, chatId, `✅ Code: <code>${code}</code>\nValue: $${amount}\nExpires in 90 days.\nApply at Digital Factory checkout.`);
   await notifyAdmins(env, `Redemption: ${code} $${amount} by ${user.id}`);
 }
 
@@ -291,14 +283,10 @@ async function calculateViralCoefficient(env) {
   const { results: users } = await env.DB.prepare("SELECT COUNT(*) as total FROM users WHERE onboarding_complete = 1").all();
   const totalUsers = users[0]?.total || 0;
   const { results: refs } = await env.DB.prepare("SELECT COUNT(DISTINCT referrer_id) as referrers, COUNT(*) as total_refs FROM referral_events").all();
-  const usersWhoReferred = refs[0]?.referrers || 0;
   const totalReferrals = refs[0]?.total_refs || 0;
   const k = totalUsers > 0 ? totalReferrals / totalUsers : 0;
-  await env.DB.prepare(`
-    INSERT INTO viral_metrics (calculated_at, total_users, users_who_referred, total_referrals, viral_coefficient)
-    VALUES (datetime('now'), ?, ?, ?, ?)
-  `).bind(totalUsers, usersWhoReferred, totalReferrals, k).run();
-  return { totalUsers, usersWhoReferred, totalReferrals, k: k.toFixed(2) };
+  await env.DB.prepare(`INSERT INTO viral_metrics (calculated_at, total_users, users_who_referred, total_referrals, viral_coefficient) VALUES (datetime('now'), ?, ?, ?, ?)`).bind(totalUsers, refs[0]?.referrers || 0, totalReferrals, k).run();
+  return { totalUsers, totalReferrals, k: k.toFixed(2) };
 }
 
 async function notifyAdmins(env, text) {
