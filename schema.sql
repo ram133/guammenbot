@@ -1,6 +1,4 @@
 -- schema.sql for Cloudflare D1
--- Run this in the D1 console after creating the database
-
 CREATE TABLE IF NOT EXISTS users (
   user_id INTEGER PRIMARY KEY,
   username TEXT,
@@ -21,6 +19,7 @@ CREATE TABLE IF NOT EXISTS users (
   daily_points_date TEXT,
   current_streak INTEGER DEFAULT 0,
   last_streak_date TEXT,
+  streak_freezes INTEGER DEFAULT 0,
   flags TEXT DEFAULT '',
   referral_code TEXT UNIQUE,
   referred_by INTEGER,
