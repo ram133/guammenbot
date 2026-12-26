@@ -1,7 +1,7 @@
 /**
  * GuammenBot — Free Telegram U-Report style bot for Guam/Pacific youth
  * Cloudflare Workers + D1
- * Expanded: polls, trivia game, referrals, viral tracking, shop funnel
+ * Features: polls, trivia, referrals, streaks + freezes with UI, viral tracking, shop funnel
  * Prime directive: free resources only.
  */
 
@@ -14,31 +14,11 @@ const GAMES = {
 };
 
 const POLLS = [
-  {
-    id: "cost_of_living",
-    question: "Biggest cost-of-living pressure on Guam right now?",
-    options: ["Housing / rent", "Groceries & food", "Utilities & power", "Transportation", "Other"],
-  },
-  {
-    id: "jobs_youth",
-    question: "What would help young people find better jobs on Guam?",
-    options: ["More local training", "Remote work opportunities", "Entrepreneurship support", "Better wages", "Other"],
-  },
-  {
-    id: "typhoon_prep",
-    question: "How prepared do you feel for the next typhoon?",
-    options: ["Very prepared", "Somewhat prepared", "Not very prepared", "Need more info", "Other"],
-  },
-  {
-    id: "mental_health",
-    question: "How easy is it to access mental health support for youth on Guam?",
-    options: ["Easy", "Okay", "Difficult", "Very difficult", "Not sure"],
-  },
-  {
-    id: "chamorro_language",
-    question: "How important is preserving the Chamorro language to you?",
-    options: ["Extremely important", "Important", "Somewhat", "Not a priority", "Other"],
-  },
+  { id: "cost_of_living", question: "Biggest cost-of-living pressure on Guam right now?", options: ["Housing / rent", "Groceries & food", "Utilities & power", "Transportation", "Other"] },
+  { id: "jobs_youth", question: "What would help young people find better jobs on Guam?", options: ["More local training", "Remote work opportunities", "Entrepreneurship support", "Better wages", "Other"] },
+  { id: "typhoon_prep", question: "How prepared do you feel for the next typhoon?", options: ["Very prepared", "Somewhat prepared", "Not very prepared", "Need more info", "Other"] },
+  { id: "mental_health", question: "How easy is it to access mental health support for youth on Guam?", options: ["Easy", "Okay", "Difficult", "Very difficult", "Not sure"] },
+  { id: "chamorro_language", question: "How important is preserving the Chamorro language to you?", options: ["Extremely important", "Important", "Somewhat", "Not a priority", "Other"] },
 ];
 
 export default {
@@ -98,6 +78,33 @@ async function upsertUser(env, user, referralCode = null) {
   return getUser(env, user.id);
 }
 
+async function updateStreak(env, userId) {
+  const user = await getUser(env, userId);
+  if (!user) return 0;
+  const today = new Date().toISOString().slice(0, 10);
+  const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  let streak = user.current_streak || 0;
+  let freezes = user.streak_freezes || 0;
+  if (user.last_streak_date === today) return streak;
+  if (user.last_streak_date === yesterday) {
+    streak += 1;
+  } else if (freezes > 0) {
+    freezes -= 1;
+    streak += 1;
+    await env.DB.prepare("UPDATE users SET streak_freezes = ? WHERE user_id = ?").bind(freezes, userId).run();
+  } else {
+    streak = 1;
+  }
+  await env.DB.prepare("UPDATE users SET current_streak = ?, last_streak_date = ? WHERE user_id = ?").bind(streak, today, userId).run();
+  let bonus = 0;
+  if (streak === 3) bonus = 2;
+  if (streak === 7) bonus = 5;
+  if (streak === 14) bonus = 10;
+  if (streak % 30 === 0 && streak > 0) bonus = 20;
+  if (bonus > 0) await addPoints(env, userId, bonus);
+  return streak;
+}
+
 async function addPoints(env, userId, amount) {
   const user = await getUser(env, userId);
   if (!user || user.frozen) return false;
@@ -122,7 +129,7 @@ async function handleUpdate(update, env) {
   if (!dbUser || startMatch) {
     const refCode = startMatch ? startMatch[1] : null;
     dbUser = await upsertUser(env, user, refCode);
-    await sendMessage(env, chatId, `Håfa Adai ${user.first_name || "friend"}! 👋\n\nWelcome to <b>GuammenBot</b>.\nAnswer short polls, play trivia, earn points, redeem for Digital Factory credit ($1 = 1 point).\n\nLet's set you up.`);
+    await sendMessage(env, chatId, `Håfa Adai ${user.first_name || "friend"}! 👋\n\nWelcome to <b>GuammenBot</b>.\nAnswer polls, play trivia, build streaks, earn points, redeem for Digital Factory credit.\n\nLet's set you up.`);
     return startOnboarding(env, chatId, dbUser);
   }
   if (text.startsWith("/")) return handleCommand(env, chatId, user, text, dbUser);
@@ -150,7 +157,7 @@ async function handleCallback(cb, env) {
   await answerCallback(env, cb.id);
   if (data.startsWith("age:")) {
     await env.DB.prepare("UPDATE users SET age_range = ?, current_step = 'onboarding_village' WHERE user_id = ?").bind(data.split(":")[1], userId).run();
-    await sendMessage(env, chatId, "2/4 — Village or island? (reply with text, e.g. Tumon, Dededo, Saipan)");
+    await sendMessage(env, chatId, "2/4 — Village or island? (reply with text)");
   } else if (data.startsWith("gender:")) {
     await env.DB.prepare("UPDATE users SET gender = ?, current_step = 'onboarding_lang' WHERE user_id = ?").bind(data.split(":")[1], userId).run();
     await sendMessage(env, chatId, "4/4 — Language?", {
@@ -163,14 +170,26 @@ async function handleCallback(cb, env) {
   } else if (data.startsWith("lang:")) {
     await env.DB.prepare("UPDATE users SET language = ?, onboarding_complete = 1, current_step = 'done', points = points + 5 WHERE user_id = ?").bind(data.split(":")[1], userId).run();
     const u = await getUser(env, userId);
-    await sendMessage(env, chatId, `✅ Onboarding done! +5 points.\nYour referral code: <code>${u.referral_code}</code>\nShare it so friends can join.\n\nTry /polls, /game, or /points.`);
+    await sendMessage(env, chatId, `✅ Onboarding done! +5 points.\nReferral: <code>${u.referral_code}</code>\nTry /polls, /game, or /freeze.`);
   } else if (data.startsWith("trivia:")) {
     const parts = data.split(":");
     const choice = parseInt(parts[1], 10);
     const correct = parseInt(parts[2], 10);
     const right = choice === correct;
-    if (right) await addPoints(env, userId, 2);
-    await sendMessage(env, chatId, right ? "✅ Correct! +2 points." : "❌ Not quite. Try another /game!");
+    if (right) {
+      await addPoints(env, userId, 2);
+      await updateStreak(env, userId);
+    }
+    await sendMessage(env, chatId, right ? "✅ Correct! +2 points. Streak updated!" : "❌ Not quite. Try another /game!");
+  } else if (data === "buy_freeze") {
+    const u = await getUser(env, userId);
+    if (!u || (u.points || 0) < 5 || (u.streak_freezes || 0) >= 3) {
+      await sendMessage(env, chatId, "Cannot buy freeze right now.");
+      return;
+    }
+    await env.DB.prepare("UPDATE users SET points = points - 5, streak_freezes = streak_freezes + 1 WHERE user_id = ?").bind(userId).run();
+    const updated = await getUser(env, userId);
+    await sendMessage(env, chatId, `✅ Freeze purchased!\nFreezes: <b>${updated.streak_freezes}/3</b>\nPoints left: ${updated.points}`);
   }
 }
 
@@ -192,7 +211,7 @@ async function handleCommand(env, chatId, user, text, dbUser) {
   switch (cmd) {
     case "/points":
     case "/balance":
-      await sendMessage(env, chatId, `📊 Balance: <b>${dbUser.points}</b> points\nPolls: ${dbUser.polls_completed}\nTrust: ${dbUser.trust_score}\nReferral: <code>${dbUser.referral_code}</code>\n\n1 point = $1 Digital Factory credit. Min 5 polls to redeem.`);
+      await sendMessage(env, chatId, `📊 Balance: <b>${dbUser.points}</b> points\nPolls: ${dbUser.polls_completed}\nStreak: ${dbUser.current_streak || 0} days\nFreezes: ${dbUser.streak_freezes || 0}/3\nTrust: ${dbUser.trust_score}\nReferral: <code>${dbUser.referral_code}</code>\n\n1 point = $1 Digital Factory credit.\nUse /freeze to buy streak protection.`);
       break;
     case "/rewards":
     case "/redeem":
@@ -205,25 +224,39 @@ async function handleCommand(env, chatId, user, text, dbUser) {
     case "/game":
     case "/trivia":
       return startTrivia(env, chatId, dbUser);
+    case "/freeze":
+      const freezes = dbUser.streak_freezes || 0;
+      const canBuy = (dbUser.points || 0) >= 5 && freezes < 3;
+      await sendMessage(env, chatId,
+        `<b>Streak Freeze</b>\n\nCurrent freezes: <b>${freezes}/3</b>\nCost: 5 points each\n\nA freeze protects your streak if you miss a day.`,
+        {
+          reply_markup: {
+            inline_keyboard: canBuy
+              ? [[{ text: "Buy Freeze (−5 pts)", callback_data: "buy_freeze" }]]
+              : [[{ text: freezes >= 3 ? "Max freezes reached" : "Need 5 points", callback_data: "noop" }]],
+          },
+        }
+      );
+      break;
     case "/refer":
     case "/referral":
-      await sendMessage(env, chatId, `Your referral code: <code>${dbUser.referral_code}</code>\nDirect: t.me/guammenbot?start=${dbUser.referral_code}\nSocial: /share\nBonus after they complete 3 polls.`);
+      await sendMessage(env, chatId, `Your referral code: <code>${dbUser.referral_code}</code>\nDirect: t.me/guammenbot?start=${dbUser.referral_code}\nSocial: /share`);
       break;
     case "/share":
-      const shareText = `Join GuammenBot! Guam youth polls + trivia → points → Digital Factory credit.\nCode: ${dbUser.referral_code}\nt.me/guammenbot?start=${dbUser.referral_code}`;
+      const shareText = `Join GuammenBot! Polls + trivia + streaks → points → Digital Factory credit.\nCode: ${dbUser.referral_code}\nt.me/guammenbot?start=${dbUser.referral_code}`;
       await sendMessage(env, chatId, `Post this:\n\n<code>${shareText}</code>`);
       break;
     case "/shop":
     case "/digitalfactory":
-      await sendMessage(env, chatId, `<b>Digital Factory</b>\nRedeem points as $1 credit.\nUse /rewards to generate a code, then apply at checkout.\nKeep engaging for more offers!`);
+      await sendMessage(env, chatId, `<b>Digital Factory</b>\nRedeem points as $1 credit with /rewards.\nKeep your streak for more offers!`);
       break;
     case "/viral":
     case "/kfactor":
       const stats = await calculateViralCoefficient(env);
-      await sendMessage(env, chatId, `<b>Viral Coefficient</b>\nUsers: ${stats.totalUsers}\nReferrals: ${stats.totalReferrals}\nK-factor: <b>${stats.k}</b>\nK > 1 = viral. Share more!`);
+      await sendMessage(env, chatId, `<b>Viral Coefficient</b>\nUsers: ${stats.totalUsers}\nReferrals: ${stats.totalReferrals}\nK-factor: <b>${stats.k}</b>`);
       break;
     case "/help":
-      await sendMessage(env, chatId, "<b>GuammenBot</b>\n/start /points /polls /game /rewards /redeem 10 /refer /share /viral /shop /help\n\nPolls + trivia → points → Digital Factory credit. Refer for bonuses.");
+      await sendMessage(env, chatId, "<b>GuammenBot</b>\n/start /points /polls /game /freeze /rewards /refer /share /viral /shop /help\n\nBuild streaks, buy freezes, earn points, redeem for Digital Factory credit.");
       break;
     default:
       await sendMessage(env, chatId, "Unknown. Try /help");
@@ -246,13 +279,14 @@ async function sendRotatingPoll(env, chatId, dbUser) {
   const poll = POLLS[dbUser.polls_completed % POLLS.length];
   await sendPoll(env, chatId, poll.question, poll.options);
   await addPoints(env, dbUser.user_id, 1);
+  await updateStreak(env, dbUser.user_id);
   await env.DB.prepare(`UPDATE users SET polls_completed = polls_completed + 1, last_poll_time = datetime('now'), trust_score = MIN(100, trust_score + 1) WHERE user_id = ?`).bind(dbUser.user_id).run();
   if (dbUser.referred_by && dbUser.polls_completed + 1 === 3) {
     await addPoints(env, dbUser.referred_by, 10);
     await env.DB.prepare(`INSERT INTO referral_events (referrer_id, referred_id, type, points_awarded, created_at) VALUES (?, ?, 'direct', 10, datetime('now'))`).bind(dbUser.referred_by, dbUser.user_id).run();
     try { await sendMessage(env, dbUser.referred_by, "🎉 Referral bonus! +10 points."); } catch {}
   }
-  await sendMessage(env, chatId, "+1 point. Check /points or play /game");
+  await sendMessage(env, chatId, "+1 point. Streak updated. Check /points or /freeze");
 }
 
 async function handleRedeem(env, chatId, user, dbUser, text) {
@@ -267,7 +301,7 @@ async function handleRedeem(env, chatId, user, dbUser, text) {
     env.DB.prepare("INSERT INTO redemptions (user_id, points_spent, code, dollar_value, status, expires_at, created_at) VALUES (?, ?, ?, ?, 'pending', ?, datetime('now'))").bind(user.id, amount, code, amount, expires),
     env.DB.prepare("UPDATE users SET points = points - ? WHERE user_id = ?").bind(amount, user.id),
   ]);
-  await sendMessage(env, chatId, `✅ Code: <code>${code}</code>\nValue: $${amount}\nExpires in 90 days.\nApply at Digital Factory checkout.`);
+  await sendMessage(env, chatId, `✅ Code: <code>${code}</code>\nValue: $${amount}\nExpires in 90 days.`);
   await notifyAdmins(env, `Redemption: ${code} $${amount} by ${user.id}`);
 }
 
@@ -282,10 +316,10 @@ async function showMyRewards(env, chatId, userId) {
 async function calculateViralCoefficient(env) {
   const { results: users } = await env.DB.prepare("SELECT COUNT(*) as total FROM users WHERE onboarding_complete = 1").all();
   const totalUsers = users[0]?.total || 0;
-  const { results: refs } = await env.DB.prepare("SELECT COUNT(DISTINCT referrer_id) as referrers, COUNT(*) as total_refs FROM referral_events").all();
+  const { results: refs } = await env.DB.prepare("SELECT COUNT(*) as total_refs FROM referral_events").all();
   const totalReferrals = refs[0]?.total_refs || 0;
   const k = totalUsers > 0 ? totalReferrals / totalUsers : 0;
-  await env.DB.prepare(`INSERT INTO viral_metrics (calculated_at, total_users, users_who_referred, total_referrals, viral_coefficient) VALUES (datetime('now'), ?, ?, ?, ?)`).bind(totalUsers, refs[0]?.referrers || 0, totalReferrals, k).run();
+  await env.DB.prepare(`INSERT INTO viral_metrics (calculated_at, total_users, total_referrals, viral_coefficient) VALUES (datetime('now'), ?, ?, ?)`).bind(totalUsers, totalReferrals, k).run();
   return { totalUsers, totalReferrals, k: k.toFixed(2) };
 }
 
