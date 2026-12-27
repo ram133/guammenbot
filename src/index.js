@@ -1152,8 +1152,12 @@ async function showRefer(env, chatId, u) {
     env.DB.prepare("SELECT COUNT(*) AS n FROM referral_clicks WHERE referrer_id = ?").bind(u.user_id).first(),
   ]);
   const village = u.village ? ` from ${u.village}` : "";
-  const share = `Håfa Adai! 🌺 I'm on GuammenBot${village} — quick Guam youth polls, daily trivia, and streaks that earn Digital Factory credit. Your voice helps our island. Join me: ${trackedLink("tg")}`;
-  const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(trackedLink("tg"))}&text=${encodeURIComponent(share)}`;
+  // Simple A/B for share message (stable per user, tagged in channel so existing stats show it)
+  const abVariant = (Number(u.user_id) % 2 === 0) ? "a" : "b";
+  const shareA = `Håfa Adai! 🌺 I'm on GuammenBot${village} — quick Guam youth polls, daily trivia, and streaks that earn Digital Factory credit. Your voice helps our island. Join me: ${trackedLink("tg-" + abVariant)}`;
+  const shareB = `Håfa Adai! Quick free polls for Guam & Pacific youth. Answer 3 and we both get bonus points. Join here: ${trackedLink("tg-" + abVariant)}`;
+  const share = abVariant === "a" ? shareA : shareB;
+  const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(trackedLink("tg-" + abVariant))}&text=${encodeURIComponent(share)}`;
   const successful = rewarded ? Number(rewarded.n) || 0 : 0;
   const clicks = clicksRow ? Number(clicksRow.n) || 0 : 0;
   const tiers = [1, 3, 5, 10];
