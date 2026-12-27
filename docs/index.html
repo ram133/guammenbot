@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GuammenBot — Free Telegram Bot for Guam &amp; Pacific Youth</title>
+<meta name="description" content="GuammenBot is a free Telegram bot for Guam and Pacific youth: polls, trivia, streaks, Chamorro word of the day, village leaderboards, and referrals. Open source on Cloudflare Workers + D1.">
+<meta name="theme-color" content="#0b6e6e">
+<meta property="og:title" content="GuammenBot — Håfa Adai from Guam &amp; the Pacific">
+<meta property="og:description" content="Free Telegram polls, trivia, and civic voice for Guam &amp; Pacific youth.">
+<meta property="og:url" content="https://t.me/guammenbot">
+<link rel="canonical" href="https://t.me/guammenbot">
+<style>
+  :root {
+    --ocean: #0b6e6e;
+    --ocean-deep: #07474a;
+    --lagoon: #1aa3a3;
+    --sunset: #f28c4b;
+    --sunset-deep: #d96a2b;
+    --sand: #fbf4e6;
+    --shell: #fffdf8;
+    --palm: #2f7d4f;
+    --ink: #1f2d2e;
+    --muted: #54686a;
+    --line: #eadfc9;
+    --radius: 18px;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    color: var(--ink);
+    background: var(--sand);
+    line-height: 1.55;
+  }
+  a { color: var(--ocean-deep); }
+  .wrap { width: min(100% - 2rem, 960px); margin-inline: auto; }
+
+  header.hero {
+    background:
+      radial-gradient(120% 90% at 85% -10%, rgba(242, 140, 75, .55), transparent 55%),
+      linear-gradient(160deg, var(--ocean) 0%, var(--ocean-deep) 100%);
+    color: #fff;
+    padding: 3rem 0 4.5rem;
+    position: relative;
+    overflow: hidden;
+  }
+  header.hero::after {
+    content: "";
+    position: absolute; left: 0; right: 0; bottom: -1px; height: 48px;
+    background: var(--sand);
+    border-radius: 50% 50% 0 0 / 100% 100% 0 0;
+  }
+  .badge {
+    display: inline-block;
+    background: rgba(255,255,255,.16);
+    border: 1px solid rgba(255,255,255,.35);
+    padding: .3rem .8rem;
+    border-radius: 999px;
+    font-size: .85rem;
+    letter-spacing: .02em;
+  }
+  h1 { font-size: clamp(2rem, 7vw, 3.2rem); line-height: 1.1; margin: .9rem 0 .6rem; }
+  .hero p.lead { font-size: clamp(1.05rem, 3.4vw, 1.25rem); max-width: 38rem; margin: 0 0 1.6rem; color: #f3fbfa; }
+  .cta-row { display: flex; flex-wrap: wrap; gap: .75rem; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: .5rem;
+    min-height: 48px; padding: .8rem 1.3rem;
+    border-radius: 999px; font-weight: 700; text-decoration: none;
+    border: 2px solid transparent;
+  }
+  .btn-primary { background: var(--sunset); color: #2a1505; box-shadow: 0 6px 18px rgba(0,0,0,.18); }
+  .btn-primary:hover, .btn-primary:focus-visible { background: #ffa466; }
+  .btn-ghost { border-color: rgba(255,255,255,.7); color: #fff; }
+  .btn-ghost:hover, .btn-ghost:focus-visible { background: rgba(255,255,255,.12); }
+  .btn:focus-visible, a:focus-visible { outline: 3px solid #ffd27a; outline-offset: 3px; }
+
+  main { padding-bottom: 3rem; }
+  section { margin-top: 2.5rem; }
+  h2 { font-size: clamp(1.4rem, 4.5vw, 1.9rem); margin: 0 0 .4rem; color: var(--ocean-deep); }
+  .sub { color: var(--muted); margin: 0 0 1.2rem; }
+
+  .menu {
+    list-style: none; padding: 0; margin: 0;
+    display: grid; gap: .75rem;
+    grid-template-columns: 1fr;
+  }
+  @media (min-width: 640px) { .menu { grid-template-columns: repeat(2, 1fr); } }
+  .menu li {
+    background: var(--shell);
+    border: 1px solid var(--line);
+    border-left: 5px solid var(--lagoon);
+    border-radius: var(--radius);
+    padding: .9rem 1rem;
+    display: flex; flex-direction: column; gap: .2rem;
+  }
+  .menu li:nth-child(3n) { border-left-color: var(--sunset); }
+  .menu li:nth-child(3n+2) { border-left-color: var(--palm); }
+  .menu code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-weight: 700; font-size: 1.02rem; color: var(--ocean-deep);
+  }
+  .menu span { color: var(--muted); font-size: .96rem; }
+
+  .cards { display: grid; gap: .9rem; grid-template-columns: 1fr; }
+  @media (min-width: 720px) { .cards { grid-template-columns: repeat(3, 1fr); } }
+  .card {
+    background: var(--shell); border: 1px solid var(--line);
+    border-radius: var(--radius); padding: 1.1rem 1.2rem;
+  }
+  .card h3 { margin: 0 0 .3rem; font-size: 1.08rem; color: var(--ocean-deep); }
+  .card p { margin: 0; color: var(--muted); }
+  .card .icon { font-size: 1.6rem; display: block; margin-bottom: .3rem; }
+
+  .join {
+    margin-top: 2.8rem;
+    background: linear-gradient(150deg, #fff6e8, #ffe8d2);
+    border: 1px solid #f3d3b3;
+    border-radius: 24px;
+    padding: 1.6rem 1.3rem;
+    text-align: center;
+  }
+  .join .btn-primary { color: #2a1505; }
+  .join p { color: var(--muted); margin: .4rem 0 1.1rem; }
+
+  footer { border-top: 1px solid var(--line); padding: 1.4rem 0 2rem; color: var(--muted); font-size: .92rem; text-align: center; }
+  footer a { margin: 0 .4rem; }
+</style>
+</head>
+<body>
+<header class="hero">
+  <div class="wrap">
+    <span class="badge">🌺 Håfa Adai · Free &amp; open source</span>
+    <h1>GuammenBot</h1>
+    <p class="lead">A free Telegram bot where Guam and Pacific youth share their voice through quick polls, daily trivia, streaks, and village leaderboards — inspired by UNICEF U-Report.</p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="https://t.me/guammenbot">Open @guammenbot in Telegram</a>
+      <a class="btn btn-ghost" href="https://github.com/ram133/guammenbot">View source on GitHub</a>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section aria-labelledby="menu-title">
+    <h2 id="menu-title">Command menu</h2>
+    <p class="sub">All 14 commands in @guammenbot. Everything is optional — join in whenever you're ready.</p>
+    <ul class="menu">
+      <li><code>/start</code><span>Håfa Adai welcome and quick setup with your village.</span></li>
+      <li><code>/polls</code><span>Answer the next Guam youth poll and earn points.</span></li>
+      <li><code>/trivia</code><span>Daily Guam &amp; Pacific trivia, same question for everyone each day.</span></li>
+      <li><code>/points</code><span>Your profile: points, polls, streaks, progress, and badges.</span></li>
+      <li><code>/streak</code><span>Your current and longest streak, plus Streak Freezes.</span></li>
+      <li><code>/challenge</code><span>This week's optional community challenge.</span></li>
+      <li><code>/chamorro</code><span>Chamorro word or phrase of the day.</span></li>
+      <li><code>/rank</code><span>Leaderboards: top villages, overall, and weekly.</span></li>
+      <li><code>/results</code><span>See how Guam voted, with anonymous counts.</span></li>
+      <li><code>/refer</code><span>Invite friends with your referral code and share links.</span></li>
+      <li><code>/referstats</code><span>Your referral clicks, channels, progress, and milestones.</span></li>
+      <li><code>/redeem</code><span>Turn points into Digital Factory store credit.</span></li>
+      <li><code>/settings</code><span>Change your village or language anytime.</span></li>
+      <li><code>/help</code><span>Show the command list inside the bot.</span></li>
+    </ul>
+  </section>
+
+  <section aria-labelledby="why-title">
+    <h2 id="why-title">Made for the islands</h2>
+    <div class="cards">
+      <div class="card"><span class="icon" aria-hidden="true">🗳️</span><h3>Your voice counts</h3><p>Short polls on topics that matter to Guam and Pacific youth, with anonymous results.</p></div>
+      <div class="card"><span class="icon" aria-hidden="true">🌴</span><h3>Village pride</h3><p>Leaderboards lead with villages, and a Chamorro word of the day keeps language close.</p></div>
+      <div class="card"><span class="icon" aria-hidden="true">💛</span><h3>Always free</h3><p>Runs on the Cloudflare Workers and D1 free tier. No ads, no trackers, no paid services.</p></div>
+    </div>
+  </section>
+
+  <section class="join" aria-labelledby="join-title">
+    <h2 id="join-title">Ready to join in?</h2>
+    <p>Open the bot in Telegram and send <strong>/start</strong>.</p>
+    <a class="btn btn-primary" href="https://t.me/guammenbot">Open @guammenbot in Telegram</a>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    GuammenBot · <a href="https://t.me/guammenbot">t.me/guammenbot</a> · <a href="https://github.com/ram133/guammenbot">GitHub</a><br>
+    Free and open source. Modeled after UNICEF U-Report.
+  </div>
+</footer>
+</body>
+</html>
