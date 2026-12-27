@@ -10,8 +10,14 @@ Repo: https://github.com/ram133/guammenbot
 2. Create D1 database `guammenbot-db` and put its id in `wrangler.toml`.
 3. Fresh database: `npx wrangler d1 execute guammenbot-db --remote --file=schema.sql`
 4. Existing database from the original schema: apply the migration once (below).
-5. Set secrets: `BOT_TOKEN`, and optionally `ADMIN_IDS` (comma-separated Telegram numeric ids).
-6. Optional var: `BOT_USERNAME` (without @). If unset, the bot looks up its username with Telegram `getMe` once per Worker isolate.
+5. Set secrets: `BOT_TOKEN`, `WEBHOOK_SECRET`, and `ADMIN_IDS` (comma-separated Telegram numeric user IDs for admin tools):
+   ```bash
+   npx wrangler secret put BOT_TOKEN
+   npx wrangler secret put WEBHOOK_SECRET
+   npx wrangler secret put ADMIN_IDS   # e.g. 123456789,987654321
+   ```
+   Or configure them in Cloudflare Dashboard → Workers & Pages → `guammenbot` → Settings → Variables and Secrets.
+6. Optional vars: `BOT_USERNAME` (without @; auto-detected via `getMe` if unset) and `PUBLIC_URL` (defaults to `https://guammenbot.3659745.workers.dev` for tracked `/r/:code/:channel` referral links).
 7. Deploy, then set the Telegram webhook to the workers.dev URL. Include `poll_answer` if you customize `allowed_updates` (Telegram includes it by default).
 
 Pushes to `main` auto-deploy through GitHub Actions when `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and `BOT_TOKEN` are configured.
@@ -19,7 +25,10 @@ Pushes to `main` auto-deploy through GitHub Actions when `CLOUDFLARE_API_TOKEN`,
 ## Upgrade an existing D1 database
 
 ```bash
+# Engagement upgrade (from original schema):
 npx wrangler d1 execute guammenbot-db --remote --file=migrations/002_engagement_upgrade.sql
+# Referral system upgrade (click tracking, fraud flags, indexes — idempotent):
+npx wrangler d1 execute guammenbot-db --remote --file=migrations/003_referral_upgrade.sql
 npx wrangler d1 execute guammenbot-db --remote --command "PRAGMA optimize;"
 ```
 
@@ -39,21 +48,33 @@ The migration adds engagement columns, the `active_polls` table, and indexes. SQ
 | /badges | Earned and upcoming badges. |
 | /rank, /leaderboard, /top | Top Villages first, plus Overall and Weekly views. |
 | /results | Anonymous vote counts and percentage bars. |
-| /refer or /share | Referral code, channel links, and a share button. |
+| /refer or /share | Referral code, tracked (`/r/:code/:ch`) and direct links, milestone overview, and a share button. |
+| /referstats or /refstats | User-facing referral dashboard: tracked clicks, conversion rates, per-channel breakdown, pending friends progress (0/3, 1/3, 2/3 polls), total referral points, and milestone rewards. |
 | /redeem | Redeem points for Digital Factory credit (5 polls, minimum 5 points). |
 | /myrewards | Your redemption codes. |
 | /settings or /prefs | Change village/island and language without restarting onboarding or earning setup points again. |
 | /help | Command list. |
 
-Admin commands (only ids in `ADMIN_IDS`): `/pending`, `/fulfill <code>`, `/freeze <user_id>`, `/unfreeze <user_id>`, `/stats`.
+Admin commands (only numeric Telegram user IDs in `ADMIN_IDS`):
+- `/pending` — list pending Digital Factory redemptions
+- `/fulfill <code>` — mark a redemption fulfilled and notify the user
+- `/freeze <user_id>` / `/unfreeze <user_id>` — pause or restore point earning for an account
+- `/flags` — inspect open automated anti-fraud flags (`velocity_cap`, `fast_referral_completion`)
+- `/resolveflag <id>` (alias `/clearflag <id>`) — mark a fraud flag resolved
+- `/stats` — users, onboarded count, poll answers, referrals, tracked clicks, pending redemptions, and open fraud flags
+- `/viral` (alias `/kfactor`) — compute and record K-factor in `viral_metrics`
 
 ## Engagement features
 
 - **Onboarding**: age, village quick-picks (Dededo, Tamuning / Tumon, Yigo, Mangilao, Barrigada, Hagåtña, Saipan, or type your own), optional gender, language. The +5 setup bonus is granted only when onboarding first becomes complete.
 - **Polls**: 12 rotating Guam/Pacific topics. Sent polls are stored in `active_polls`. Telegram `poll_answer` records the choice in `poll_answers`, awards +1 once per poll, updates streaks and the weekly challenge, and checks the referral bonus.
-- **Referrals**: `/start ref_<CODE>` and `/start ref_<CODE>_<channel>` (`tg`, `ig`, `wa`, `fb`, `tt`). After the new user answers 3 polls, the referrer gets +3 and the new user gets +2, once, guarded by `referral_rewarded`.
+- **Referrals & click tracking**:
+  - Tracked redirect links `GET /r/:code/:channel` log non-PII clicks to `referral_clicks` (code, referrer, channel, short UA hash — no raw IP) and return HTTP 302 to `https://t.me/<bot>?start=ref_<CODE>_<channel>`.
+  - After a referred user answers 3 polls, the referrer gets **+3 points** and the new user gets **+2 points**, bypassing `DAILY_POINT_CAP` so referral rewards are never lost (while still respecting frozen accounts).
+  - **One-time referral milestones** (tracked via badges and logged in `referral_events`): **3 referrals** → +5 pts (`referrals_3`), **5 referrals** → +10 pts + 1 Streak Freeze (`referrals_5`), **10 referrals** → +20 pts + 1 Streak Freeze (`referrals_10`).
+  - **Anti-fraud**: daily rewarded-referral velocity cap (`MAX_REFERRALS_PER_DAY = 5` per ChST day; excess referrals are deferred and flagged) and fast-completion timing check (`< 30s` from join to 3 polls), logged to `fraud_flags` for admin review via `/flags`.
 - **Streaks (ChST, UTC+10)**: a poll or daily trivia counts. Missing exactly one day uses one Streak Freeze automatically when one is available. Milestone bonuses: 3 days +2, 7 days +4, 14 days +6, 30 days +10, within the daily point cap.
-- **Badges**: `first_poll`, `polls_5`, `trivia_starter`, `streak_7`, `streak_30`, `first_referral`.
+- **Badges**: `first_poll`, `polls_5`, `trivia_starter`, `streak_7`, `streak_30`, `first_referral`, `referrals_3`, `referrals_5`, `referrals_10`.
 - **Leaderboards**: Top Villages by points and members, Top Voices by points and streak (display name and village, never raw user ids), and this week's poll activity. A per-user, per-view cooldown of about 20 seconds lives in memory and does not write to D1.
 - **Results**: anonymized counts from `poll_answers`.
 
@@ -76,6 +97,9 @@ Copy is aligned with Self-Determination Theory: participation is optional, feedb
 - `idx_redemptions_code` on `redemptions(code)`
 - `idx_poll_answers_poll_user` on `poll_answers(poll_id, user_id)`
 - `idx_poll_answers_user_answered` on `poll_answers(user_id, answered_at DESC)`
+- `idx_referral_events_referrer_created` on `referral_events(referrer_id, created_at DESC)`
+- `idx_referral_clicks_referrer_channel` on `referral_clicks(referrer_id, channel)`
+- `idx_fraud_flags_status_created` on `fraud_flags(status, created_at DESC)`
 
 After deploying the schema or migration, run `PRAGMA optimize;` once.
 
@@ -97,6 +121,15 @@ EXPLAIN QUERY PLAN SELECT code FROM redemptions WHERE user_id = 1 ORDER BY creat
 EXPLAIN QUERY PLAN SELECT code FROM redemptions WHERE status = 'pending' ORDER BY created_at DESC;
 -- good: SEARCH redemptions USING INDEX idx_redemptions_status_created (status=?)
 -- bad:  SCAN redemptions
+
+EXPLAIN QUERY PLAN SELECT channel, COUNT(*) FROM referral_clicks WHERE referrer_id = 1 GROUP BY channel;
+-- good: SEARCH referral_clicks USING COVERING INDEX idx_referral_clicks_referrer_channel (referrer_id=?)
+
+EXPLAIN QUERY PLAN SELECT COUNT(*) FROM referral_events WHERE referrer_id = 1 AND created_at >= '2026-12-26T14:00:00.000Z';
+-- good: SEARCH referral_events USING COVERING INDEX idx_referral_events_referrer_created (referrer_id=? AND created_at>?)
+
+EXPLAIN QUERY PLAN SELECT id, flag_type FROM fraud_flags WHERE status = 'open' ORDER BY created_at DESC LIMIT 20;
+-- good: SEARCH fraud_flags USING INDEX idx_fraud_flags_status_created (status=?)
 ```
 
 ## Free-tier guardrails

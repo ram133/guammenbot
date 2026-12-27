@@ -24,6 +24,14 @@ const REDEEM_MIN_POINTS = 5;
 const FREEZE_COST = 2;
 const MAX_FREEZES = 3;
 const RANK_COOLDOWN_MS = 20000;
+const DEFAULT_PUBLIC_URL = "https://guammenbot.3659745.workers.dev";
+const MAX_REFERRALS_PER_DAY = 5;
+const FAST_REFERRAL_SECONDS = 30;
+const REFERRAL_MILESTONES = [
+  { count: 3, badge: "referrals_3", points: 5, freezes: 0, label: "3 referrals" },
+  { count: 5, badge: "referrals_5", points: 10, freezes: 1, label: "5 referrals" },
+  { count: 10, badge: "referrals_10", points: 20, freezes: 1, label: "10 referrals" },
+];
 
 const POLLS = [
   { id: "cost_of_living", question: "Biggest cost-of-living pressure on Guam right now?", options: ["Housing / rent", "Groceries & food", "Utilities & power", "Transportation", "Other"] },
@@ -91,6 +99,9 @@ const BADGES = {
   streak_7: "🔥 7-Day Streak",
   streak_30: "🌟 30-Day Streak",
   first_referral: "🤝 First Referral",
+  referrals_3: "🌱 Island Connector (3 Referrals)",
+  referrals_5: "🌊 Community Builder (5 Referrals)",
+  referrals_10: "🌺 Guam Ambassador (10 Referrals)",
 };
 
 const STREAK_MILESTONES = { 3: 2, 7: 4, 14: 6, 30: 10 };
@@ -105,9 +116,53 @@ let globalLastSent = 0;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function publicBaseUrl(env) {
+  return String(env.PUBLIC_URL || DEFAULT_PUBLIC_URL).replace(/\/+$/, "");
+}
+
+function shortUaHash(ua) {
+  const s = String(ua || "").slice(0, 200);
+  if (!s) return null;
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+async function handleReferralRedirect(request, env, code, channel) {
+  const cleanCode = code.toUpperCase();
+  const cleanChannel = (channel || "link").toLowerCase();
+  try {
+    const owner = await env.DB.prepare("SELECT user_id FROM users WHERE referral_code = ?").bind(cleanCode).first();
+    if (owner) {
+      await env.DB.prepare(
+        "INSERT INTO referral_clicks (referral_code, referrer_id, channel, ua_hash, clicked_at) VALUES (?, ?, ?, ?, ?)"
+      ).bind(cleanCode, owner.user_id, cleanChannel, shortUaHash(request.headers.get("user-agent")), nowIso()).run();
+    }
+  } catch (e) {
+    console.error("referral click log error:", e);
+  }
+  let username = env.BOT_USERNAME || cachedBotUsername;
+  if (!username) {
+    try { username = await getBotUsername(env); } catch { username = "guammenbot"; }
+  }
+  const target = `https://t.me/${username}?start=ref_${cleanCode}_${cleanChannel}`;
+  return new Response(null, {
+    status: 302,
+    headers: { Location: target, "Cache-Control": "no-store" },
+  });
+}
+
 export default {
   async fetch(request, env) {
-    if (request.method === "GET") return new Response("GuammenBot running.", { status: 200 });
+    if (request.method === "GET") {
+      const url = new URL(request.url);
+      const refMatch = url.pathname.match(/^\/r\/([A-Za-z0-9]{3,40})(?:\/([A-Za-z0-9_-]{1,12}))?\/?$/);
+      if (refMatch) return handleReferralRedirect(request, env, refMatch[1], refMatch[2] || "link");
+      return new Response("GuammenBot running.", { status: 200 });
+    }
     if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
     const secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
     if (env.WEBHOOK_SECRET && secret !== env.WEBHOOK_SECRET) return new Response("Unauthorized", { status: 401 });
@@ -189,6 +244,10 @@ function chstShifted(ms = Date.now()) {
 }
 function chstDate(ms = Date.now()) {
   return chstShifted(ms).toISOString().slice(0, 10);
+}
+function chstDayStartUtcIso(dateStr = chstDate()) {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d, 0, 0, 0) - 10 * 3600 * 1000).toISOString();
 }
 function dayNumber(dateStr) {
   return Math.round(Date.parse(dateStr + "T00:00:00Z") / 86400000);
@@ -332,7 +391,7 @@ async function updateUser(env, userId, fields) {
 function parseReferralPayload(payload) {
   if (!payload) return null;
   const p = String(payload).trim();
-  let m = p.match(/^ref_([A-Za-z0-9]{3,40})(?:_([A-Za-z]{2,10}))?$/i);
+  let m = p.match(/^ref_([A-Za-z0-9]{3,40})(?:_([A-Za-z0-9_-]{1,12}))?$/i);
   if (m) return { code: m[1].toUpperCase(), source: m[2] ? m[2].toLowerCase() : "link" };
   m = p.match(/^([A-Za-z0-9]{3,40})$/);
   if (m) return { code: m[1].toUpperCase(), source: "legacy" };
@@ -368,8 +427,14 @@ function cappedPoints(u, amount) {
   return Math.max(0, Math.min(amount, DAILY_POINT_CAP - daily));
 }
 
-async function addPoints(env, userId, amount) {
+async function addPoints(env, userId, amount, options = {}) {
   const u = await getUser(env, userId);
+  if (!u || u.frozen || amount <= 0) return 0;
+  if (options.bypassDailyCap) {
+    await env.DB.prepare("UPDATE users SET points = points + ?, last_activity = ? WHERE user_id = ?")
+      .bind(amount, nowIso(), userId).run();
+    return amount;
+  }
   const allowed = cappedPoints(u, amount);
   if (allowed <= 0) return 0;
   const today = chstDate();
@@ -602,6 +667,7 @@ async function handleCallback(cb, env) {
   if (data === "menu:trivia") return startTrivia(env, chatId, u);
   if (data === "menu:points") return showPoints(env, chatId, u);
   if (data === "menu:refer") return showRefer(env, chatId, u);
+  if (data === "menu:referstats") return showReferStats(env, chatId, u);
   if (data === "menu:streak") return showStreak(env, chatId, u);
   if (data.startsWith("trivia:")) return answerTrivia(env, chatId, userId, u, data);
   if (data === "buy_freeze") return buyFreeze(env, chatId, userId);
@@ -742,29 +808,135 @@ async function handlePollAnswer(pa, env) {
   return sendMessage(env, chatId, text, { reply_markup: nextActionKeyboard(polls < REDEEM_MIN_POLLS ? "poll" : "points") });
 }
 
+async function logFraudFlag(env, userId, relatedUserId, flagType, details) {
+  try {
+    const dup = await env.DB.prepare(
+      "SELECT id FROM fraud_flags WHERE user_id = ? AND COALESCE(related_user_id, 0) = ? AND flag_type = ? AND status = 'open' LIMIT 1"
+    ).bind(userId, relatedUserId || 0, flagType).first();
+    if (dup) return false;
+    await env.DB.prepare(
+      "INSERT INTO fraud_flags (user_id, related_user_id, flag_type, details, status, created_at) VALUES (?, ?, ?, ?, 'open', ?)"
+    ).bind(userId, relatedUserId || null, flagType, String(details || "").slice(0, 300), nowIso()).run();
+    await notifyAdmins(env, `⚠️ Fraud flag [<b>${esc(flagType)}</b>] user ${userId}: ${esc(details || "")}`);
+    return true;
+  } catch (e) {
+    console.error("logFraudFlag error:", e);
+    return false;
+  }
+}
+
 async function maybeRewardReferral(env, u) {
   if (!u.referred_by || u.referral_rewarded || (u.polls_completed || 0) < 3) return "";
+  const referrer = await getUser(env, u.referred_by);
+  if (!referrer) return "";
+
+  // Anti-fraud timing check: flag suspiciously fast 3-poll completion for admin review.
+  const joinedMs = parseUtc(u.join_date);
+  if (joinedMs) {
+    const elapsedSec = Math.floor((Date.now() - joinedMs) / 1000);
+    if (elapsedSec >= 0 && elapsedSec < FAST_REFERRAL_SECONDS) {
+      await logFraudFlag(
+        env,
+        referrer.user_id,
+        u.user_id,
+        "fast_referral_completion",
+        `Referred user ${u.user_id} completed 3 polls in ${elapsedSec}s after joining`
+      );
+    }
+  }
+
+  // If both accounts are frozen, neither can receive points; leave unclaimed.
+  if (referrer.frozen && u.frozen) return "";
+
+  // Anti-fraud daily velocity cap for active referrers (ChST day).
+  if (!referrer.frozen) {
+    const dayStart = chstDayStartUtcIso();
+    const todayRow = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM referral_events WHERE referrer_id = ? AND type LIKE 'polls_3:%' AND created_at >= ?"
+    ).bind(referrer.user_id, dayStart).first();
+    const todayCount = todayRow ? Number(todayRow.n) || 0 : 0;
+    if (todayCount >= MAX_REFERRALS_PER_DAY) {
+      await logFraudFlag(
+        env,
+        referrer.user_id,
+        u.user_id,
+        "velocity_cap",
+        `Exceeded ${MAX_REFERRALS_PER_DAY} rewarded referrals on ChST ${chstDate()} (referred user ${u.user_id} deferred)`
+      );
+      return "";
+    }
+  }
+
+  // Atomically claim this referral only after eligibility checks pass.
   const claim = await env.DB.prepare(
     "UPDATE users SET referral_rewarded = 1 WHERE user_id = ? AND COALESCE(referral_rewarded, 0) = 0 AND referred_by IS NOT NULL AND polls_completed >= 3"
   ).bind(u.user_id).run();
   if (!claim || !claim.meta || claim.meta.changes !== 1) return "";
-  const got = await addPoints(env, u.user_id, 2);
-  const referrer = await getUser(env, u.referred_by);
-  let refGot = 0;
-  if (referrer) {
-    refGot = await addPoints(env, referrer.user_id, 3);
-    const owned = parseBadges(referrer.badges);
-    const fresh = awardBadges(referrer, owned, [["first_referral", true]]);
-    if (fresh.length) await updateUser(env, referrer.user_id, { badges: owned.join(",") });
+
+  // Award referred user welcome bonus (+2), bypassing daily poll/trivia cap (still respects frozen).
+  const got = await addPoints(env, u.user_id, 2, { bypassDailyCap: true });
+  u.referral_rewarded = 1;
+
+  // If referrer is frozen, skip referrer bonus, 0-point event row, and +0 message.
+  if (referrer.frozen) {
+    return got > 0 ? `🤝 Referral welcome bonus: <b>+${got} points</b>!` : "";
+  }
+
+  const refGot = await addPoints(env, referrer.user_id, 3, { bypassDailyCap: true });
+  if (refGot > 0) {
     await env.DB.prepare("INSERT INTO referral_events (referrer_id, referred_id, type, points_awarded, created_at) VALUES (?, ?, ?, ?, ?)")
       .bind(referrer.user_id, u.user_id, "polls_3:" + (u.referral_source || "link"), refGot, nowIso()).run();
+  }
+
+  // Count successful referrals & check one-time badges + milestone rewards.
+  const succRow = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM users WHERE referred_by = ? AND referral_rewarded = 1"
+  ).bind(referrer.user_id).first();
+  const successful = succRow ? Number(succRow.n) || 0 : 0;
+
+  const freshReferrer = await getUser(env, referrer.user_id) || referrer;
+  const owned = parseBadges(freshReferrer.badges);
+  const freshBadges = awardBadges(freshReferrer, owned, [["first_referral", successful >= 1]]);
+  const milestoneLines = [];
+  let freezesAdded = 0;
+
+  for (const ms of REFERRAL_MILESTONES) {
+    if (successful >= ms.count && !owned.includes(ms.badge)) {
+      owned.push(ms.badge);
+      freshBadges.push(ms.badge);
+      const bonusPts = await addPoints(env, referrer.user_id, ms.points, { bypassDailyCap: true });
+      if (bonusPts > 0) {
+        await env.DB.prepare("INSERT INTO referral_events (referrer_id, referred_id, type, points_awarded, created_at) VALUES (?, ?, ?, ?, ?)")
+          .bind(referrer.user_id, u.user_id, "milestone_" + ms.count, bonusPts, nowIso()).run();
+      }
+      let freezeNote = "";
+      if (ms.freezes > 0) {
+        const curFreezes = (freshReferrer.streak_freezes || 0) + freezesAdded;
+        const canAdd = Math.max(0, Math.min(ms.freezes, MAX_FREEZES - curFreezes));
+        if (canAdd > 0) {
+          freezesAdded += canAdd;
+          freezeNote = ` + ${canAdd} 🧊 Streak Freeze`;
+        }
+      }
+      milestoneLines.push(`🏆 Milestone reached (${ms.label}): <b>+${bonusPts} bonus points</b>${freezeNote}!`);
+    }
+  }
+
+  const refUpdates = {};
+  if (freshBadges.length) refUpdates.badges = owned.join(",");
+  if (freezesAdded > 0) refUpdates.streak_freezes = Math.min(MAX_FREEZES, (freshReferrer.streak_freezes || 0) + freezesAdded);
+  if (Object.keys(refUpdates).length) await updateUser(env, referrer.user_id, refUpdates);
+
+  if (refGot > 0) {
     try {
+      const msText = milestoneLines.length ? "\n\n" + milestoneLines.join("\n") : "";
       await sendMessage(env, referrer.user_id,
-        `🎉 A friend you invited answered 3 polls! You earned <b>+${refGot} points</b>. Si Yu'os Ma'åse' for growing the island voice.` + badgeCelebration(fresh),
-        { reply_markup: nextActionKeyboard("points") });
+        `🎉 A friend you invited answered 3 polls! You earned <b>+${refGot} points</b>. Si Yu'os Ma'åse' for growing the island voice.` +
+        msText + badgeCelebration(freshBadges),
+        { reply_markup: { inline_keyboard: [[btn("📈 Referral Stats", "menu:referstats"), btn("📊 Check Points", "menu:points")]] } });
     } catch {}
   }
-  u.referral_rewarded = 1;
+
   return got > 0 ? `🤝 Referral welcome bonus: <b>+${got} points</b>!` : "";
 }
 
@@ -971,24 +1143,124 @@ async function showSettings(env, chatId, u) {
 async function showRefer(env, chatId, u) {
   const username = await getBotUsername(env);
   const code = u.referral_code;
-  const link = (ch) => `https://t.me/${username}?start=ref_${code}_${ch}`;
-  const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE referred_by = ?").bind(u.user_id).first();
-  const rewarded = await env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE referred_by = ? AND referral_rewarded = 1").bind(u.user_id).first();
+  const base = publicBaseUrl(env);
+  const trackedLink = (ch) => `${base}/r/${code}/${ch}`;
+  const directLink = (ch) => `https://t.me/${username}?start=ref_${code}_${ch}`;
+  const [row, rewarded, clicksRow] = await Promise.all([
+    env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE referred_by = ?").bind(u.user_id).first(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE referred_by = ? AND referral_rewarded = 1").bind(u.user_id).first(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM referral_clicks WHERE referrer_id = ?").bind(u.user_id).first(),
+  ]);
   const village = u.village ? ` from ${u.village}` : "";
-  const share = `Håfa Adai! 🌺 I'm on GuammenBot${village} — quick Guam youth polls, daily trivia, and streaks that earn Digital Factory credit. Your voice helps our island. Join me: ${link("tg")}`;
-  const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(link("tg"))}&text=${encodeURIComponent(share)}`;
+  const share = `Håfa Adai! 🌺 I'm on GuammenBot${village} — quick Guam youth polls, daily trivia, and streaks that earn Digital Factory credit. Your voice helps our island. Join me: ${trackedLink("tg")}`;
+  const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(trackedLink("tg"))}&text=${encodeURIComponent(share)}`;
   const successful = rewarded ? Number(rewarded.n) || 0 : 0;
+  const clicks = clicksRow ? Number(clicksRow.n) || 0 : 0;
   const tiers = [1, 3, 5, 10];
   const nextTier = tiers.find((t) => successful < t) || (Math.floor(successful / 10) + 1) * 10;
   const prevTier = [...tiers].reverse().find((t) => t <= successful) || 0;
-  const text = `🤝 <b>Invite friends</b>\nYour code: <code>${esc(code)}</code>\nFriends joined: <b>${row ? row.n : 0}</b> · Completed 3 polls: <b>${successful}</b>\n` +
-    `${bar(successful - prevTier, nextTier - prevTier)} ${successful}/${nextTier} successful referrals toward your next referral milestone\n\n` +
-    `When a friend you invite answers 3 polls, you get <b>+3</b> and they get <b>+2</b>. Sharing is always up to you.\n\n` +
-    `<b>Share links</b>\nTelegram: ${link("tg")}\nInstagram: ${link("ig")}\nWhatsApp: ${link("wa")}\nFacebook: ${link("fb")}\nTikTok: ${link("tt")}\n\n` +
+  const text = `🤝 <b>Invite friends</b>\nYour code: <code>${esc(code)}</code>\n` +
+    `Clicks: <b>${clicks}</b> · Joined: <b>${row ? row.n : 0}</b> · Completed 3 polls: <b>${successful}</b>\n` +
+    `${bar(successful - prevTier, nextTier - prevTier)} ${successful}/${nextTier} toward your next referral milestone\n\n` +
+    `When a friend answers 3 polls, you get <b>+3</b> and they get <b>+2</b> (never lost to the daily cap).\n` +
+    `🏆 Milestones: <b>3</b> refs (+5 pts) · <b>5</b> refs (+10 pts &amp; 1 Freeze) · <b>10</b> refs (+20 pts &amp; 1 Freeze)\n\n` +
+    `<b>Tracked links (counts clicks)</b>\nTelegram: ${trackedLink("tg")}\nInstagram: ${trackedLink("ig")}\nWhatsApp: ${trackedLink("wa")}\nFacebook: ${trackedLink("fb")}\nTikTok: ${trackedLink("tt")}\n\n` +
+    `<b>Direct Telegram link</b>\n${directLink("tg")}\n\n` +
     `<b>Ready-to-copy message</b>\n<code>${esc(share)}</code>`;
   return sendMessage(env, chatId, text, { reply_markup: { inline_keyboard: [
     [{ text: "📤 Share on Telegram", url: shareUrl }],
-    [btn("🗳️ Answer a Poll", "menu:polls"), btn("📊 Check Points", "menu:points")],
+    [btn("📈 Referral Stats", "menu:referstats"), btn("📊 Check Points", "menu:points")],
+    [btn("🗳️ Answer a Poll", "menu:polls")],
+  ] } });
+}
+
+async function showReferStats(env, chatId, u) {
+  u = await getUser(env, u.user_id) || u;
+  const [clicksRes, refsRes, ptsRow] = await Promise.all([
+    env.DB.prepare("SELECT channel, COUNT(*) AS n FROM referral_clicks WHERE referrer_id = ? GROUP BY channel").bind(u.user_id).all(),
+    env.DB.prepare("SELECT COALESCE(referral_source, 'link') AS source, COALESCE(referral_rewarded, 0) AS rewarded, COALESCE(polls_completed, 0) AS polls FROM users WHERE referred_by = ?").bind(u.user_id).all(),
+    env.DB.prepare("SELECT COALESCE(SUM(points_awarded), 0) AS total FROM referral_events WHERE referrer_id = ?").bind(u.user_id).first(),
+  ]);
+
+  const clicksByChannel = {};
+  let totalClicks = 0;
+  for (const r of (clicksRes.results || [])) {
+    const ch = String(r.channel || "link").toLowerCase();
+    const n = Number(r.n) || 0;
+    clicksByChannel[ch] = (clicksByChannel[ch] || 0) + n;
+    totalClicks += n;
+  }
+
+  const signupsByChannel = {};
+  const rewardedByChannel = {};
+  let totalJoined = 0;
+  let totalRewarded = 0;
+  let p0 = 0, p1 = 0, p2 = 0, pQueued = 0;
+  for (const r of (refsRes.results || [])) {
+    const ch = String(r.source || "link").toLowerCase();
+    totalJoined += 1;
+    signupsByChannel[ch] = (signupsByChannel[ch] || 0) + 1;
+    if (Number(r.rewarded) === 1) {
+      totalRewarded += 1;
+      rewardedByChannel[ch] = (rewardedByChannel[ch] || 0) + 1;
+    } else {
+      const p = Number(r.polls) || 0;
+      if (p <= 0) p0 += 1;
+      else if (p === 1) p1 += 1;
+      else if (p === 2) p2 += 1;
+      else pQueued += 1;
+    }
+  }
+
+  const totalPts = ptsRow ? Number(ptsRow.total) || 0 : 0;
+  const clickConv = totalClicks > 0 ? ` (${Math.min(100, Math.round((totalJoined / totalClicks) * 100))}% click→join)` : "";
+  const pollConv = totalJoined > 0 ? ` (${Math.round((totalRewarded / totalJoined) * 100)}%)` : "";
+  const pendingTotal = p0 + p1 + p2 + pQueued;
+
+  const channelKeys = Array.from(new Set([
+    ...Object.keys(CHANNELS),
+    "link",
+    ...Object.keys(clicksByChannel),
+    ...Object.keys(signupsByChannel),
+  ]));
+  const activeChannels = channelKeys.filter((ch) => (clicksByChannel[ch] || 0) > 0 || (signupsByChannel[ch] || 0) > 0);
+  let channelLines = "";
+  if (activeChannels.length) {
+    for (const ch of activeChannels) {
+      const label = CHANNELS[ch] || (ch === "link" ? "Direct / Link" : ch.toUpperCase());
+      channelLines += `• ${esc(label)} (${esc(ch)}): ${clicksByChannel[ch] || 0} clicks · ${signupsByChannel[ch] || 0} joined · ${rewardedByChannel[ch] || 0} rewarded\n`;
+    }
+  } else {
+    channelLines = "No clicks or signups yet — grab your tracked links in /refer!\n";
+  }
+
+  const owned = parseBadges(u.badges);
+  const tiers = [1, 3, 5, 10];
+  const nextTier = tiers.find((t) => totalRewarded < t) || (Math.floor(totalRewarded / 10) + 1) * 10;
+  const prevTier = [...tiers].reverse().find((t) => t <= totalRewarded) || 0;
+  let milestoneLines = `${owned.includes("first_referral") ? "✅" : "▫️"} 1 referral — ${BADGES.first_referral}\n`;
+  for (const ms of REFERRAL_MILESTONES) {
+    const perk = ms.freezes > 0 ? `+${ms.points} pts &amp; +${ms.freezes} Freeze` : `+${ms.points} pts`;
+    milestoneLines += `${owned.includes(ms.badge) ? "✅" : "▫️"} ${ms.count} referrals — ${perk}\n`;
+  }
+
+  const pendingLine = pendingTotal > 0
+    ? `⏳ <b>Pending friends (${pendingTotal})</b>: ${p0} at 0/3 · ${p1} at 1/3 · ${p2} at 2/3 polls` + (pQueued > 0 ? ` · ${pQueued} queued` : "")
+    : `⏳ <b>Pending friends</b>: 0`;
+
+  const text = `📈 <b>Your Referral Stats</b>\n` +
+    `Code: <code>${esc(u.referral_code)}</code>\n\n` +
+    `🔗 Tracked clicks: <b>${totalClicks}</b>\n` +
+    `👥 Friends joined: <b>${totalJoined}</b>${clickConv}\n` +
+    `✅ Completed 3 polls: <b>${totalRewarded}</b>${pollConv}\n` +
+    `💰 Referral points earned: <b>${totalPts}</b>\n\n` +
+    `${pendingLine}\n\n` +
+    `<b>By channel</b>\n${channelLines}\n` +
+    `<b>Milestones</b> (${bar(totalRewarded - prevTier, nextTier - prevTier)} ${totalRewarded}/${nextTier})\n${milestoneLines}`;
+
+  return sendMessage(env, chatId, text, { reply_markup: { inline_keyboard: [
+    [btn("🤝 Share Links", "menu:refer"), btn("📊 Check Points", "menu:points")],
+    [btn("🗳️ Answer a Poll", "menu:polls")],
   ] } });
 }
 
@@ -1166,14 +1438,38 @@ async function handleAdmin(env, chatId, from, cmd, text) {
     if (!res.meta || res.meta.changes !== 1) return sendMessage(env, chatId, "User not found.");
     return sendMessage(env, chatId, `✅ User ${id} ${val ? "frozen" : "unfrozen"}.`);
   }
+  if (cmd === "/flags") {
+    const { results } = await env.DB.prepare(
+      "SELECT id, user_id, related_user_id, flag_type, details, created_at FROM fraud_flags WHERE status = 'open' ORDER BY created_at DESC LIMIT 20"
+    ).all();
+    if (!results.length) return sendMessage(env, chatId, "No open fraud flags.");
+    let msg = "⚠️ <b>Open fraud flags</b>\n";
+    for (const r of results) {
+      const rel = r.related_user_id ? ` (ref ${r.related_user_id})` : "";
+      msg += `• <b>#${r.id}</b> [${esc(r.flag_type)}] user <code>${r.user_id}</code>${rel} — ${esc(r.details || "")} · ${esc(r.created_at || "")}\n`;
+    }
+    msg += "\nResolve with /resolveflag ID or freeze with /freeze USER_ID";
+    return sendMessage(env, chatId, msg);
+  }
+  if (cmd === "/resolveflag" || cmd === "/clearflag") {
+    const id = parseInt(arg, 10);
+    if (!id) return sendMessage(env, chatId, `Usage: ${cmd} FLAG_ID`);
+    const res = await env.DB.prepare("UPDATE fraud_flags SET status = 'resolved' WHERE id = ? AND status = 'open'").bind(id).run();
+    if (!res.meta || res.meta.changes !== 1) return sendMessage(env, chatId, "Flag not found or already resolved.");
+    return sendMessage(env, chatId, `✅ Flag #${id} marked resolved.`);
+  }
   if (cmd === "/stats") {
-    const users = await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first();
-    const onboarded = await env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE onboarding_complete = 1").first();
-    const answers = await env.DB.prepare("SELECT COUNT(*) AS n FROM poll_answers").first();
-    const pending = await env.DB.prepare("SELECT COUNT(*) AS n FROM redemptions WHERE status = 'pending'").first();
-    const refs = await env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE referred_by IS NOT NULL").first();
+    const [users, onboarded, answers, pending, refs, clicks, openFlags] = await Promise.all([
+      env.DB.prepare("SELECT COUNT(*) AS n FROM users").first(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE onboarding_complete = 1").first(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM poll_answers").first(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM redemptions WHERE status = 'pending'").first(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE referred_by IS NOT NULL").first(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM referral_clicks").first(),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM fraud_flags WHERE status = 'open'").first(),
+    ]);
     return sendMessage(env, chatId,
-      `📊 <b>Stats</b>\nUsers: <b>${users.n}</b> (onboarded ${onboarded.n})\nPoll answers: <b>${answers.n}</b>\nReferred users: <b>${refs.n}</b>\nPending redemptions: <b>${pending.n}</b>`);
+      `📊 <b>Stats</b>\nUsers: <b>${users.n}</b> (onboarded ${onboarded.n})\nPoll answers: <b>${answers.n}</b>\nReferred users: <b>${refs.n}</b>\nTracked referral clicks: <b>${clicks.n}</b>\nPending redemptions: <b>${pending.n}</b>\nOpen fraud flags: <b>${openFlags.n}</b>`);
   }
   if (cmd === "/viral" || cmd === "/kfactor") {
     const stats = await calculateViralCoefficient(env);
@@ -1197,7 +1493,7 @@ async function calculateViralCoefficient(env) {
 
 async function handleCommand(env, chatId, from, text, u) {
   const cmd = text.split(/\s+/)[0].toLowerCase().replace(/@\w+$/, "");
-  const adminCmds = ["/pending", "/fulfill", "/freeze", "/unfreeze", "/stats", "/viral", "/kfactor"];
+  const adminCmds = ["/pending", "/fulfill", "/freeze", "/unfreeze", "/flags", "/resolveflag", "/clearflag", "/stats", "/viral", "/kfactor"];
   // /freeze is the user's streak-freeze command unless an admin passes a user id.
   if (adminCmds.includes(cmd) && !(cmd === "/freeze" && !text.split(/\s+/)[1])) {
     if (isAdmin(env, from.id)) return handleAdmin(env, chatId, from, cmd, text);
@@ -1252,6 +1548,9 @@ async function handleCommand(env, chatId, from, text, u) {
     case "/referral":
     case "/share":
       return showRefer(env, chatId, u);
+    case "/referstats":
+    case "/refstats":
+      return showReferStats(env, chatId, u);
     case "/shop":
     case "/digitalfactory":
       return sendMessage(env, chatId, "<b>Digital Factory</b>\nPoints can be redeemed as credit with /redeem once you've answered 5 polls.\n" + pollProgressLine(u.polls_completed), { reply_markup: nextActionKeyboard("points") });
@@ -1264,7 +1563,7 @@ async function handleCommand(env, chatId, from, text, u) {
         "/challenge — this week's community challenge\n/chamorro — Chamorro word of the day\n" +
         "/points — your profile, progress &amp; badges\n/badges — badge list\n" +
         "/rank — villages, overall &amp; weekly leaderboards\n/results — how Guam voted\n" +
-        "/refer — invite friends\n/redeem — Digital Factory credit\n/myrewards — your codes\n" +
+        "/refer — invite friends (tracked &amp; direct links)\n/referstats — your referral clicks, channels &amp; milestones\n/redeem — Digital Factory credit\n/myrewards — your codes\n" +
         "/settings — village &amp; language\n\nEverything is optional — join in whenever you're ready.",
         { reply_markup: quickMenu() });
     default:

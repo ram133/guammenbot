@@ -88,6 +88,28 @@ CREATE TABLE IF NOT EXISTS active_polls (
   created_at TEXT
 );
 
+-- Tracked clicks on Worker redirect links (/r/:code/:channel). No IP or raw PII stored.
+CREATE TABLE IF NOT EXISTS referral_clicks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  referral_code TEXT NOT NULL,
+  referrer_id INTEGER NOT NULL,
+  channel TEXT NOT NULL DEFAULT 'link',
+  ua_hash TEXT,
+  clicked_at TEXT NOT NULL,
+  FOREIGN KEY (referrer_id) REFERENCES users(user_id)
+);
+
+-- Automated anti-fraud flags for admin review (/flags, /resolveflag).
+CREATE TABLE IF NOT EXISTS fraud_flags (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  related_user_id INTEGER,
+  flag_type TEXT NOT NULL,
+  details TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  created_at TEXT NOT NULL
+);
+
 -- Indexes: lean and idempotent. Composite indexes cover the multi-column filters/sorts;
 -- rarely queried columns are intentionally left unindexed to protect D1's free write quota.
 CREATE INDEX IF NOT EXISTS idx_users_referral ON users(referral_code);
@@ -102,6 +124,9 @@ CREATE INDEX IF NOT EXISTS idx_redemptions_code ON redemptions(code);
 CREATE INDEX IF NOT EXISTS idx_poll_answers_poll_user ON poll_answers(poll_id, user_id);
 CREATE INDEX IF NOT EXISTS idx_poll_answers_user_answered ON poll_answers(user_id, answered_at DESC);
 CREATE INDEX IF NOT EXISTS idx_referral_events_referrer ON referral_events(referrer_id);
+CREATE INDEX IF NOT EXISTS idx_referral_events_referrer_created ON referral_events(referrer_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_referral_clicks_referrer_channel ON referral_clicks(referrer_id, channel);
+CREATE INDEX IF NOT EXISTS idx_fraud_flags_status_created ON fraud_flags(status, created_at DESC);
 
 -- After deploying this schema (or the migration), run once so SQLite refreshes planner stats:
 --   npx wrangler d1 execute guammenbot-db --remote --command "PRAGMA optimize;"
