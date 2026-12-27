@@ -6,7 +6,7 @@ compatibility_date = "2024-12-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "guammenbot-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "17b6b82c-d476-4fe4-ac6d-ba75710f1b39"
 
 # Optional: set these as secrets via `wrangler secret put` or dashboard
 # [vars]
