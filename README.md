@@ -34,6 +34,8 @@ Pushes to `main` auto-deploy through GitHub Actions when `CLOUDFLARE_API_TOKEN`,
 npx wrangler d1 execute guammenbot-db --remote --file=migrations/002_engagement_upgrade.sql
 # Referral system upgrade (click tracking, fraud flags, indexes — idempotent):
 npx wrangler d1 execute guammenbot-db --remote --file=migrations/003_referral_upgrade.sql
+# uReport / iReport dispatches (reporter profiles, reports, votes, rate limits — idempotent):
+npx wrangler d1 execute guammenbot-db --remote --file=migrations/004_ureport.sql
 npx wrangler d1 execute guammenbot-db --remote --command "PRAGMA optimize;"
 ```
 
@@ -59,6 +61,37 @@ The migration adds engagement columns, the `active_polls` table, and indexes. SQ
 | /myrewards | Your redemption codes. |
 | /settings or /prefs | Change village/island and language without restarting onboarding or earning setup points again. |
 | /help | Command list. |
+
+### uReport / iReport commands
+
+These match what the public hub at https://ram133.github.io/ureport/ advertises. They work even before Guammen setup is finished. `/start` and `/help` stay the GuammenBot menus.
+
+| Command | What it does |
+| --- | --- |
+| /ureport <text> | File a community dispatch. Send `/ureport` alone and the next message becomes the report. |
+| /ireport <text> | File a breaking alert, same flow as `/ureport`. |
+| /status | Your reporter rank, reports filed, and community score. |
+| /quiz | Quick multiple-choice Guam question with answer buttons. |
+| /fact | A random Guam fact. |
+| /hub, /live, /web | Link to the live uReport hub. |
+
+Dispatches get 👍 Credible / 👎 Unverified buttons. Each person has one vote per dispatch and can switch it. Report text and names are HTML-escaped. Each reporter can file 5 dispatches per 10 minutes.
+
+Reporter profiles, dispatches, and votes live in D1 (`ureport_reporters`, `ureport_reports`, `ureport_votes`, `ureport_rate_limits`), shared with the hub.
+
+### uReport hub JSON API
+
+Served by this Worker at `https://guammenbot.3659745.workers.dev/api/...` with CORS for `https://ram133.github.io`. These routes do not use the Telegram webhook secret. `POST /` (the webhook) still returns 401 without the secret header.
+
+| Route | Purpose |
+| --- | --- |
+| GET /api/feed | Latest 30 visible dispatches as JSON `{ ok, dispatches: [...] }` |
+| GET /api/status?id=<reporter id> | Reporter profile, rank, reports, score |
+| POST /api/signup | `{ name, handle, id }` creates or returns a web reporter profile |
+| POST /api/report | `{ tag, body, name, userId }` files a web dispatch |
+| POST /api/vote | `{ dispatchId, voterId, action }` records a credible/unverified vote |
+
+Web writes are rate limited per hashed client address (no raw IP is stored). Web reporter IDs cannot be all digits, so the web cannot post as a Telegram reporter.
 
 Admin commands (only numeric Telegram user IDs in `ADMIN_IDS`):
 - `/pending` — list pending Digital Factory redemptions
@@ -106,6 +139,8 @@ Copy is aligned with Self-Determination Theory: participation is optional, feedb
 - `idx_referral_events_referrer_created` on `referral_events(referrer_id, created_at DESC)`
 - `idx_referral_clicks_referrer_channel` on `referral_clicks(referrer_id, channel)`
 - `idx_fraud_flags_status_created` on `fraud_flags(status, created_at DESC)`
+- `idx_ureport_reports_visible_created` on `ureport_reports(hidden, created_at DESC)`
+- `idx_ureport_reports_reporter_created` on `ureport_reports(reporter_id, created_at DESC)`
 
 After deploying the schema or migration, run `PRAGMA optimize;` once.
 

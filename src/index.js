@@ -17,6 +17,8 @@
  * feedback is specific and progress-oriented, and community/village contribution comes first.
  */
 
+import { UREPORT_COMMANDS, handleUreportCommand, handleUreportPendingText, handleUreportCallback, handleUreportApi } from "./ureport.js";
+
 const DAILY_POINT_CAP = 15;
 const POLL_COOLDOWN_MS = 4 * 3600 * 1000;
 const REDEEM_MIN_POLLS = 5;
@@ -157,6 +159,12 @@ async function handleReferralRedirect(request, env, code, channel) {
 
 export default {
   async fetch(request, env) {
+    // uReport hub JSON API (/api/feed, /api/status, /api/signup, /api/report, /api/vote).
+    // Handled before the Telegram webhook secret check; the webhook path itself is unchanged.
+    {
+      const apiUrl = new URL(request.url);
+      if (apiUrl.pathname === "/api" || apiUrl.pathname.startsWith("/api/")) return handleUreportApi(request, env, apiUrl);
+    }
     if (request.method === "GET") {
       const url = new URL(request.url);
       const refMatch = url.pathname.match(/^\/r\/([A-Za-z0-9]{3,40})(?:\/([A-Za-z0-9_-]{1,12}))?\/?$/);
@@ -512,12 +520,17 @@ async function handleUpdate(update, env) {
   }
 
   const existing = await getUser(env, from.id);
+  const earlyCmd = text.startsWith("/") ? text.split(/\s+/)[0].toLowerCase().replace(/@\w+$/, "") : "";
   if (!existing) {
     const { user } = await ensureUser(env, from, null);
+    // uReport commands advertised by the public hub work even before Guammen setup.
+    if (user && UREPORT_COMMANDS.has(earlyCmd) && await handleUreportCommand(env, chatId, from, text, earlyCmd)) return;
     return startOnboarding(env, chatId, user, from);
   }
 
   if (text.startsWith("/")) return handleCommand(env, chatId, from, text, existing);
+
+  if (await handleUreportPendingText(env, chatId, from, text)) return;
 
   if (!existing.onboarding_complete) return handleOnboardingReply(env, chatId, from, text, existing);
   if (existing.current_step === "settings_village") {
@@ -619,6 +632,8 @@ async function handleCallback(cb, env) {
   const chatId = cb.message && cb.message.chat ? cb.message.chat.id : cb.from.id;
   const userId = cb.from.id;
   if (data === "noop") return answerCallback(env, cb.id, "");
+  // uReport votes (ur:up:<id> / ur:down:<id>) and quiz answers (uq:<quiz>:<choice>).
+  if (data.startsWith("ur:") || data.startsWith("uq:")) return handleUreportCallback(cb, env);
   await answerCallback(env, cb.id);
   let u = await getUser(env, userId);
   if (!u) {
@@ -1503,6 +1518,9 @@ async function handleCommand(env, chatId, from, text, u) {
     if (isAdmin(env, from.id)) return handleAdmin(env, chatId, from, cmd, text);
     if (cmd !== "/freeze") return sendMessage(env, chatId, "Unknown command. Try /help");
   }
+  if (UREPORT_COMMANDS.has(cmd) && await handleUreportCommand(env, chatId, from, text, cmd)) return;
+  // A different command cancels a pending "/ureport" prompt.
+  await handleUreportPendingText(env, chatId, from, text);
   if (!u.onboarding_complete && cmd !== "/help") {
     return sendMessage(env, chatId, "Let's finish the quick setup first.", {}).then(() => askStep(env, chatId, u.current_step || "onboarding_age"));
   }
@@ -1568,7 +1586,11 @@ async function handleCommand(env, chatId, from, text, u) {
         "/points — your profile, progress &amp; badges\n/badges — badge list\n" +
         "/rank — villages, overall &amp; weekly leaderboards\n/results — how Guam voted\n" +
         "/refer — invite friends (tracked &amp; direct links)\n/referstats — your referral clicks, channels &amp; milestones\n/redeem — Digital Factory credit\n/myrewards — your codes\n" +
-        "/settings — village &amp; language\n\nEverything is optional — join in whenever you're ready.",
+        "/settings — village &amp; language\n\n" +
+        "<b>uReport / iReport</b>\n" +
+        "/ureport &lt;text&gt; — file a community dispatch\n/ireport &lt;text&gt; — file a breaking alert\n" +
+        "/status — your reporter rank &amp; score\n/quiz — quick Guam quiz\n/fact — random Guam fact\n" +
+        "/hub, /live or /web — live uReport hub link\n\nEverything is optional — join in whenever you're ready.",
         { reply_markup: quickMenu() });
     default:
       return sendMessage(env, chatId, "I don't recognize that one. /help shows what you can do.", { reply_markup: quickMenu() });
